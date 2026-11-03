@@ -58,3 +58,8 @@ load_reward_normalizer: true
 # physical-exploration patch 2: path to a pxp run's pxp_config.json; its critic block composes the critic over the env's
 # head signals (pxp.critic). null = this repository's own double critic, unchanged.
 pxp_critic_config: null
+
+# physical-exploration patch 4: .npz of demo transitions (physical-exploration tools/export_demos_flashsac.py), kept in
+# a separate never-overwritten buffer; each batch is demo_ratio demo rows, the rest online (RLPD). null = no demos.
+demo_path: null
+demo_ratio: 0.5

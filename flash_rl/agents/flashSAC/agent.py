@@ -81,6 +81,12 @@ class FlashSACConfig:
     # critic over the env's head signals; null = this repository's own double critic, unchanged.
     pxp_critic_config: Optional[str] = None
 
+    # physical-exploration patch 4: demonstrations, RLPD-style symmetric sampling. demo_path is an .npz of demo
+    # transitions (tools/export_demos_flashsac.py) held in a separate buffer that is never overwritten; each update's
+    # batch is demo_ratio demo rows and the rest online rows. null = no demos, unchanged.
+    demo_path: Optional[str] = None
+    demo_ratio: float = 0.5
+
 
 def _init_flashsac_networks(
     actor_observation_dim: int,
@@ -333,6 +339,30 @@ def _update_networks(
     return update_info
 
 
+def _load_demo_buffer(cfg: FlashSACConfig, observation_space, action_space, n_demo: int) -> TorchUniformBuffer:
+    """Patch 4: the demo transitions of cfg.demo_path in a buffer of exactly their size, sampled n_demo rows at a time."""
+    import numpy as np
+
+    assert 0 < n_demo < cfg.sample_batch_size, "demo_ratio must leave both demo and online rows in a batch"
+    assert cfg.n_step == 1, "demo transitions are one-step"
+    d = np.load(cfg.demo_path)
+    n, obs_dim = d["obs"].shape
+    assert obs_dim == observation_space.shape[-1], f"demo obs width {obs_dim} != env {observation_space.shape[-1]}"
+    assert d["action"].shape[1] == action_space.shape[-1], "demo action width differs from the env's"
+    buf = TorchUniformBuffer(observation_space=observation_space, action_space=action_space, n_step=1, gamma=cfg.gamma,
+                             max_length=n, min_length=n, sample_batch_size=n_demo, device_type=cfg.buffer_device_type)
+    tr = {"observation": d["obs"], "action": d["action"], "reward": d["reward"], "terminated": d["terminated"],
+          "truncated": d["truncated"], "next_observation": d["next_obs"]}
+    if "heads" in d.files:
+        tr["heads"] = d["heads"]
+    buf.add(tr)
+    assert len(buf) == n
+    print(f"\033[32m[FlashSAC]\033[0m demo buffer: {n} transitions from {cfg.demo_path}, {n_demo} of "
+          f"{cfg.sample_batch_size} rows per batch, {int(d['terminated'].sum())} terminal, "
+          f"reward mean {float(d['reward'].mean()):.3f}", flush=True)
+    return buf
+
+
 def _resolve_compile_mode(mode: str) -> str:
     """Resolve 'auto' compile mode based on the installed torch version."""
     if mode != "auto":
@@ -433,6 +463,12 @@ class FlashSACAgent(BaseAgent[FlashSACConfig]):
                 device=self._device,
             )
 
+        # Demo buffer (patch 4): rebuilt from the .npz on every start, so resume snapshots need not carry it
+        n_demo = int(round(self._cfg.demo_ratio * self._cfg.sample_batch_size)) if self._cfg.demo_path else 0
+        self._demo_buffer = None
+        if n_demo:
+            self._demo_buffer = _load_demo_buffer(self._cfg, observation_space, action_space, n_demo)
+
         # Replay buffer
         self._replay_buffer = TorchUniformBuffer(
             observation_space=observation_space,
@@ -441,7 +477,7 @@ class FlashSACAgent(BaseAgent[FlashSACConfig]):
             gamma=self._cfg.gamma,
             max_length=self._cfg.buffer_max_length,
             min_length=self._cfg.buffer_min_length,
-            sample_batch_size=self._cfg.sample_batch_size,
+            sample_batch_size=self._cfg.sample_batch_size - n_demo,
             device_type=self._cfg.buffer_device_type,
         )
 
@@ -498,6 +534,11 @@ class FlashSACAgent(BaseAgent[FlashSACConfig]):
 
     def update(self) -> dict[str, Any]:
         batch = cast(dict[str, torch.Tensor], self._replay_buffer.sample())
+        if self._demo_buffer is not None:   # patch 4: online rows first, then demo rows
+            demo = cast(dict[str, torch.Tensor], self._demo_buffer.sample())
+            assert demo.keys() == batch.keys(), f"demo fields {sorted(demo)} != online fields {sorted(batch)}"
+            n_online = len(batch["reward"])
+            batch = {k: torch.cat([batch[k], demo[k]], dim=0) for k in batch}
 
         for k, v in batch.items():
             batch[k] = v.to(self._device, non_blocking=True)
@@ -544,6 +585,11 @@ class FlashSACAgent(BaseAgent[FlashSACConfig]):
                 update_info[key] = value.item()
             elif not isinstance(value, dict):
                 update_info[key] = float(value)
+        if self._demo_buffer is not None:
+            update_info["demo/batch_demo_rows"] = float(len(batch["reward"]) - n_online)
+            update_info["demo/batch_online_rows"] = float(n_online)
+            update_info["demo/batch_demo_reward_mean"] = batch["reward"][n_online:].mean().item()   # normalised
+            update_info["demo/batch_online_reward_mean"] = batch["reward"][:n_online].mean().item()
 
         return update_info
 
