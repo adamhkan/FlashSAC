@@ -27,7 +27,10 @@ class PxpVectorEnv(VectorEnv):
         body = dict(cfg.get("body") or {})
         if eval_mode and body.get("fatigue"):   # evaluation worlds: same observation layout, fatigue off (as OGPO's eval env)
             body["fatigue"] = dict(body["fatigue"], enabled=False, log_dir=None)
-        self._env = make_env(cfg["env"], num_envs, seed=seed, body=body)
+        env_cfg = dict(cfg["env"])
+        if eval_mode:                           # evaluation worlds start from the benchmark inits only (no demo starts)
+            env_cfg.pop("demo_starts", None)
+        self._env = make_env(env_cfg, num_envs, seed=seed, body=body)
         self.num_envs = int(num_envs)
         obs_shape = self._env.spec.obs["state"][0]
         self.single_observation_space = gym.spaces.Box(-np.inf, np.inf, obs_shape, np.float32)

@@ -4,6 +4,7 @@ from dataclasses import dataclass, replace
 from typing import Any, MutableMapping, Optional, cast
 
 import gymnasium as gym
+import numpy as np
 import torch
 import torch.optim as optim
 from torch.amp.grad_scaler import GradScaler
@@ -86,6 +87,34 @@ class FlashSACConfig:
     # batch is demo_ratio demo rows and the rest online rows. null = no demos, unchanged.
     demo_path: Optional[str] = None
     demo_ratio: float = 0.5
+
+    # physical-exploration: task-progress gate on the cost heads' actor weight. With lo/hi set, every cost head's weight
+    # in the actor's Q is multiplied by g = clip((m - lo) / (hi - lo), 0, 1), m = running mean of the online per-step
+    # reward (raw units; EMA with rate cost_weight_gate_rate per env step). The cost heads are trained as before.
+    # null = constant weights, unchanged.
+    cost_weight_gate_lo: Optional[float] = None
+    cost_weight_gate_hi: Optional[float] = None
+    cost_weight_gate_rate: float = 1e-4
+    # physical-exploration: with cost_weight_gate_latch the gate never decreases (the running maximum of g is used), so
+    # the cost term cannot close itself by slowing the task once it is on (c6: the weight fell from 0.24 to 0.10).
+    cost_weight_gate_latch: bool = False
+    # physical-exploration: warm-start aids. actor_freeze_updates: the first N agent updates skip the actor and
+    # temperature updates (all critic heads train). cost_weight_ramp_steps: the cost heads' actor weight is multiplied by
+    # a ramp from 0 to 1 over this many env steps after the freeze ends (0 while frozen); composes with the gate. 0 = off.
+    actor_freeze_updates: int = 0
+    cost_weight_ramp_steps: int = 0
+    # init_replay_from: a replay_buffer.pt of the init_from run (narrower observation, task head only) loaded at a fresh
+    # start with the new observation dims zero-padded; a trailing "valid" column in the stored heads marks those rows (0)
+    # so the cost heads' TD loss ignores them (new rows: 1). null = fresh buffer, unchanged.
+    init_replay_from: Optional[str] = None
+    # physical-exploration: per-step discount of the cost heads' TD targets (the task head keeps gamma). null = gamma.
+    cost_head_gamma: Optional[float] = None
+    # physical-exploration: warm start from another run's snapshot dir (actor.pt, critic.pt, target_critic.pt,
+    # temperature.pt, reward_normalizer.pt). The actor and the task head's twin critics (members 0, 1) are loaded with
+    # their input layers padded for extra observation dims (zero linear columns, neutral input-norm entries); extra
+    # critic members (cost heads) keep their fresh init; optimizers and the replay buffer start fresh. Applied when the
+    # agent is built; a resume snapshot of this run, if any, overrides it. null = off.
+    init_from: Optional[str] = None
 
 
 def _init_flashsac_networks(
@@ -281,6 +310,8 @@ def _update_networks(
     device: torch.device,
     grad_scaler: Optional[GradScaler],
     pxp: Any = None,
+    cost_gate: Optional[float] = None,
+    cost_mask: Optional[torch.Tensor] = None,
 ) -> dict[str, torch.Tensor]:
     if do_actor_update:
         # Update actor
@@ -294,6 +325,7 @@ def _update_networks(
             use_amp=cfg.use_amp,
             grad_scaler=grad_scaler,
             pxp=pxp,
+            cost_gate=cost_gate,
         )
 
         # Update temperature
@@ -322,6 +354,8 @@ def _update_networks(
         use_amp=cfg.use_amp,
         grad_scaler=grad_scaler,
         pxp=pxp,
+        cost_gamma=cfg.cost_head_gamma,
+        cost_mask=cost_mask,
     )
 
     target_critic_info = update_target_network(
@@ -424,6 +458,15 @@ class FlashSACAgent(BaseAgent[FlashSACConfig]):
             self._pxp = from_config(critic_cfg, [tuple(h) for h in env_info["head_spec"]])
             assert self._pxp.layout == "separate", "FlashSAC composes heads as separate twin critics (layout: separate)"
             assert cfg.n_step == 1, "head signals are one-step"
+        assert cfg.cost_head_gamma is None or (self._pxp is not None and 0.0 <= cfg.cost_head_gamma < 1.0), \
+            "cost_head_gamma needs a composed critic with cost heads and a value in [0, 1)"
+        self._gate_on = cfg.cost_weight_gate_lo is not None or cfg.cost_weight_gate_hi is not None
+        self._reward_mean: Optional[float] = None
+        self._gate_max: float = 0.0
+        if self._gate_on:
+            assert cfg.cost_weight_gate_lo is not None and cfg.cost_weight_gate_hi is not None, "set both gate bounds"
+            assert cfg.cost_weight_gate_hi > cfg.cost_weight_gate_lo, "cost_weight_gate_hi must exceed lo"
+            assert self._pxp is not None and "cost" in self._pxp.kinds, "the cost-weight gate needs a pxp critic with a cost head"
 
         # Initialize networks
         (
@@ -440,6 +483,9 @@ class FlashSACAgent(BaseAgent[FlashSACConfig]):
             num_qs=2 if self._pxp is None else 2 * self._pxp.G,
         )
         self._update_step = 0
+        self._env_steps = 0                    # env transitions seen (for cost_weight_ramp_steps)
+        self._heads_valid_col = False          # init_replay_from: stored heads carry a trailing valid column
+        self._ramp_start: Optional[int] = None  # env step at which the actor freeze ended
 
         # Grad scaler for FP16 AMP
         self._grad_scaler = GradScaler(device=self._device.type, enabled=self._cfg.use_amp)
@@ -469,6 +515,9 @@ class FlashSACAgent(BaseAgent[FlashSACConfig]):
         if n_demo:
             self._demo_buffer = _load_demo_buffer(self._cfg, observation_space, action_space, n_demo)
 
+        if self._cfg.init_from:
+            self._apply_init_from(self._cfg.init_from)
+
         # Replay buffer
         self._replay_buffer = TorchUniformBuffer(
             observation_space=observation_space,
@@ -480,6 +529,8 @@ class FlashSACAgent(BaseAgent[FlashSACConfig]):
             sample_batch_size=self._cfg.sample_batch_size - n_demo,
             device_type=self._cfg.buffer_device_type,
         )
+        if self._cfg.init_replay_from:
+            self._apply_init_replay_from(self._cfg.init_replay_from)
 
     def sample_actions(
         self,
@@ -517,8 +568,17 @@ class FlashSACAgent(BaseAgent[FlashSACConfig]):
         return actions.cpu().numpy()
 
     def process_transition(self, transition: MutableMapping[str, Tensor]) -> None:
+        if self._heads_valid_col:   # init_replay_from: new rows carry valid = 1
+            h = np.asarray(transition["heads"], dtype=np.float32).reshape(len(np.asarray(transition["reward"])), -1)
+            transition["heads"] = np.concatenate([h, np.ones((h.shape[0], 1), np.float32)], 1)
         # add to replay buffer
         self._replay_buffer.add(transition)
+        self._env_steps += int(np.size(np.asarray(transition["reward"])))
+
+        if self._gate_on:   # running mean of the raw online reward for the cost-weight gate
+            r = float(np.mean(np.asarray(transition["reward"], dtype=np.float64)))
+            m = self._reward_mean
+            self._reward_mean = r if m is None else m + self._cfg.cost_weight_gate_rate * (r - m)
 
         # update reward normalizer
         if self._cfg.normalize_reward:
@@ -564,6 +624,11 @@ class FlashSACAgent(BaseAgent[FlashSACConfig]):
                 batch["head_reward"] = self.reward_normalizer.normalize_rewards(batch["head_reward"])
 
         # Update step
+        frozen = self._update_step < self._cfg.actor_freeze_updates
+        if not frozen and self._cfg.cost_weight_ramp_steps > 0 and self._ramp_start is None:
+            self._ramp_start = self._env_steps
+        ramp = self._cost_ramp(frozen)
+        cost_mult = (self._cost_gate() if self._gate_on else 1.0) * ramp
         _update_info = _update_networks(
             batch=batch,
             actor=self._actor,
@@ -571,10 +636,12 @@ class FlashSACAgent(BaseAgent[FlashSACConfig]):
             target_critic=self._target_critic,
             temperature=self._temperature,
             cfg=self._cfg,
-            do_actor_update=(self._update_step % self._cfg.actor_update_period == 0),
+            do_actor_update=(not frozen) and (self._update_step % self._cfg.actor_update_period == 0),
             device=self._device,
             grad_scaler=self._grad_scaler,
             pxp=self._pxp,
+            cost_gate=cost_mult if (self._gate_on or self._cfg.cost_weight_ramp_steps > 0) else None,
+            cost_mask=batch["heads"][:, -1] if self._heads_valid_col else None,
         )
         self._update_step += 1
 
@@ -590,8 +657,107 @@ class FlashSACAgent(BaseAgent[FlashSACConfig]):
             update_info["demo/batch_online_rows"] = float(n_online)
             update_info["demo/batch_demo_reward_mean"] = batch["reward"][n_online:].mean().item()   # normalised
             update_info["demo/batch_online_reward_mean"] = batch["reward"][:n_online].mean().item()
+        if self._gate_on:
+            update_info["cost_gate/gate"] = self._cost_gate()
+            update_info["cost_gate/reward_mean"] = float("nan") if self._reward_mean is None else self._reward_mean
+        if self._cfg.actor_freeze_updates > 0:
+            update_info["actor/frozen"] = float(frozen)
+        if self._cfg.cost_weight_ramp_steps > 0:
+            update_info["actor/cost_ramp"] = ramp
 
         return update_info
+
+    def _cost_ramp(self, frozen: bool) -> float:
+        if self._cfg.cost_weight_ramp_steps <= 0:
+            return 1.0
+        if frozen or self._ramp_start is None:
+            return 0.0
+        return float(min(max((self._env_steps - self._ramp_start) / self._cfg.cost_weight_ramp_steps, 0.0), 1.0))
+
+    def _cost_gate(self) -> float:
+        if self._reward_mean is None:
+            return 0.0
+        lo, hi = self._cfg.cost_weight_gate_lo, self._cfg.cost_weight_gate_hi
+        g = float(min(max((self._reward_mean - lo) / (hi - lo), 0.0), 1.0))
+        if self._cfg.cost_weight_gate_latch:
+            self._gate_max = max(self._gate_max, g)
+            return self._gate_max
+        return g
+
+    def _apply_init_replay_from(self, path: str) -> None:
+        """Load an older run's replay buffer (narrower observation, task head only) for the task head: observation dims
+        zero-padded to this run's width, cost-head signals 0, and a trailing valid column = 0 in the stored heads; new
+        transitions get valid = 1 and the cost heads' TD loss only counts valid rows."""
+        import tempfile
+        d = torch.load(path, map_location="cpu", weights_only=False)
+        n = int(d["num_in_buffer"]); width = int(self._replay_buffer._observations.shape[-1]); old = int(d["observation"].shape[-1])
+        assert old <= width, f"init_replay_from observation width {old} > this run's {width}"
+        G = self._pxp.G if self._pxp is not None else 1
+        pad = lambda x: torch.cat([x, torch.zeros(x.shape[0], width - old, dtype=x.dtype)], 1)
+        heads_old = d["heads"] if "heads" in d else torch.zeros(n, 1)
+        heads = torch.zeros(n, G + 1, dtype=torch.float32); heads[:, : heads_old.shape[1]] = heads_old[:, :G]   # task col; cost cols 0; valid 0
+        out = dict(d); out["observation"] = pad(d["observation"]); out["next_observation"] = pad(d["next_observation"]); out["heads"] = heads
+        with tempfile.NamedTemporaryFile(suffix=".pt", delete=False) as f:
+            torch.save(out, f.name)
+        self._replay_buffer.load(f.name); os.unlink(f.name)
+        self._heads_valid_col = True
+        print(f"\033[32m[FlashSAC]\033[0m init_replay_from {path}: {n} transitions, obs {old}->{width} (padded), heads {heads_old.shape[1]}->{G}+valid (old rows valid=0: cost heads skip them)")
+
+    def _apply_init_from(self, path: str) -> None:
+        """Load actor + task-head critics from `path` (a snapshot of a run with the same architecture, possibly fewer
+        observation dims and fewer critic members), see FlashSACConfig.init_from."""
+        import torch.nn.functional as F  # noqa: F401
+
+        def net_module(net):
+            return getattr(net.network, "_orig_mod", net.network)
+
+        def insert(t, dim, at, n, fill):
+            if n == 0:
+                return t
+            shape = list(t.shape); shape[dim] = n
+            pad = torch.full(shape, fill, dtype=t.dtype, device=t.device)
+            return torch.cat([t.narrow(dim, 0, at), pad, t.narrow(dim, at, t.shape[dim] - at)], dim=dim)
+
+        def padded(src, cur, obs_old, obs_new, ensemble):
+            """src: loaded state dict; cur: the live module's state dict. Members i < N_old of each tensor are taken from
+            src (input-layer tensors padded), the rest stay as in cur."""
+            out = {}
+            n = obs_new - obs_old
+            for k, v in cur.items():
+                if k not in src:
+                    out[k] = v; continue
+                t = src[k].to(v.device)
+                if k.startswith("embedder.norm."):
+                    fill = 1.0 if k.endswith(("weight", "running_var")) else 0.0
+                    t = insert(t, t.ndim - 1, obs_old, n, fill)
+                elif k == "embedder.w.w.weight" or k == "embedder.w.weight":
+                    t = insert(t, t.ndim - 1, obs_old, n, 0.0)
+                if ensemble and t.shape[0] < v.shape[0]:      # fewer members in src: fill the first ones
+                    merged = v.clone(); merged[: t.shape[0]] = t; t = merged
+                assert t.shape == v.shape, f"{k}: {tuple(t.shape)} vs {tuple(v.shape)}"
+                out[k] = t
+            return out
+
+        def load_sd(fname):
+            sd = torch.load(os.path.join(path, fname), map_location=self._device, weights_only=False)["network_state_dict"]
+            return {k.replace("_orig_mod.", ""): v for k, v in sd.items()}
+
+        actor_sd = load_sd("actor.pt"); critic_sd = load_sd("critic.pt"); target_sd = load_sd("target_critic.pt")
+        obs_old_actor = actor_sd["embedder.norm.weight"].numel()
+        obs_old_critic = critic_sd["embedder.norm.weight"].shape[-1] - self._action_dim
+        with torch.no_grad():
+            a = net_module(self._actor); a.load_state_dict(padded(actor_sd, a.state_dict(), obs_old_actor, self._actor_observation_dim, False))
+            c = net_module(self._critic); c.load_state_dict(padded(critic_sd, c.state_dict(), obs_old_critic, self._critic_observation_dim, True))
+            tc = net_module(self._target_critic); tc.load_state_dict(padded(target_sd, tc.state_dict(), obs_old_critic, self._critic_observation_dim, True))
+        self._temperature.load(os.path.join(path, "temperature.pt"), load_optimizer=False)
+        rn = os.path.join(path, "reward_normalizer.pt")
+        if self.reward_normalizer is not None and os.path.isfile(rn):
+            self.reward_normalizer.load(rn)                     # return statistics (G_rms, G_r_max) from the source run;
+            self.reward_normalizer.G_r = torch.zeros(1, dtype=torch.float32, device=self._device)   # per-world accumulators restart (re-sized to this run's worlds)
+        n_src = critic_sd["embedder.norm.weight"].shape[0]
+        print(f"\033[32m[FlashSAC]\033[0m init_from {path}: actor obs {obs_old_actor}->{self._actor_observation_dim} (padded), "
+              f"critic members 0..{n_src - 1} of {net_module(self._critic).num_qs} obs {obs_old_critic}->{self._critic_observation_dim} (padded), "
+              f"temperature + reward normalizer loaded; optimizers and replay fresh. A resume snapshot of this run overrides this.")
 
     def save(self, path: str) -> None:
         os.makedirs(path, exist_ok=True)
@@ -606,6 +772,11 @@ class FlashSACAgent(BaseAgent[FlashSACConfig]):
             "update_step": self._update_step,
             "grad_scaler_state_dict": self._grad_scaler.state_dict(),
         }
+        if self._gate_on:
+            agent_state["reward_mean"] = self._reward_mean
+            agent_state["gate_max"] = self._gate_max
+        agent_state["env_steps"] = self._env_steps
+        agent_state["ramp_start"] = self._ramp_start
         torch.save(agent_state, os.path.join(path, "agent_state.pt"))
         print(f"\033[32m[FlashSAC]\033[0m Successfully saved checkpoint {self._update_step} at {path}.")
 
@@ -627,6 +798,11 @@ class FlashSACAgent(BaseAgent[FlashSACConfig]):
             agent_state = torch.load(agent_state_path, map_location=self._device)
             self._update_step = agent_state["update_step"]
             self._grad_scaler.load_state_dict(agent_state["grad_scaler_state_dict"])
+            if self._gate_on:
+                self._reward_mean = agent_state.get("reward_mean")
+                self._gate_max = float(agent_state.get("gate_max", 0.0))
+            self._env_steps = int(agent_state.get("env_steps", 0))
+            self._ramp_start = agent_state.get("ramp_start")
 
         if self._cfg.load_reward_normalizer:
             assert self.reward_normalizer is not None

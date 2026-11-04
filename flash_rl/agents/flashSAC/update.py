@@ -88,11 +88,13 @@ def update_actor(
     use_amp: bool,
     grad_scaler: Optional[GradScaler],
     pxp: Any = None,
+    cost_gate: Optional[float] = None,
 ) -> dict[str, torch.Tensor]:
     """Update actor network.
 
     pxp: a pxp.critic CriticSpec (physical-exploration patch 2) or None. With a spec the critic holds 2 twins per head,
     each head's value is the min over its twins and the actor maximises sum_h w_h Q_h with the batch's head weights.
+    cost_gate: if set, the cost heads' weights are multiplied by it (task-progress gate, agent key cost_weight_gate_lo/hi).
 
     Args:
         actor: Actor network.
@@ -128,7 +130,12 @@ def update_actor(
         else:
             from pxp.critic import torch_face as C
             q_h = qs.view(pxp.G, 2, -1).min(dim=1).values                       # (G, B)
-            q = C.aggregate(q_h, C.weights(pxp, batch["heads"][:, list(pxp.columns)]))
+            w_h = C.weights(pxp, batch["heads"][:, list(pxp.columns)])
+            if cost_gate is not None:
+                is_cost = torch.tensor([k == "cost" for k in pxp.kinds], device=w_h.device)[:, None]
+                w_h = torch.where(is_cost, w_h * cost_gate, w_h)
+                gate_info = {"cost_weight": w_h[is_cost.expand_as(w_h)].mean().detach()}
+            q = C.aggregate(q_h, w_h)
         critic.network.requires_grad_(True)
 
         temp_value = temperature().detach()
@@ -168,6 +175,8 @@ def update_actor(
         "entropy": entropy,
         "mean_action": mean_action,
     }
+    if cost_gate is not None:
+        update_info.update(gate_info)
     update_info = add_prefix_to_keys(update_info, "actor")
 
     return update_info
@@ -188,12 +197,16 @@ def update_critic(
     use_amp: bool,
     grad_scaler: Optional[GradScaler],
     pxp: Any = None,
+    cost_gamma: Optional[float] = None,
+    cost_mask: Optional[torch.Tensor] = None,
 ) -> dict[str, torch.Tensor]:
     """Update critic network.
 
     pxp: a pxp.critic CriticSpec or None (see update_actor). With a spec, one categorical target per head from that
     head's (normalised) reward and done in batch["head_reward"] / batch["head_done"], each against the min-twin of that
     head; the entropy bonus enters every head's target, as vadar-public's sac_vadar (entropy_backup).
+    cost_gamma: if set, the per-step discount of the cost heads' targets (the task head keeps gamma).
+    cost_mask: (B,) 1/0 per row; when given, the cost heads' loss counts only rows with 1 (init_replay_from).
 
     Args:
         actor: Actor network.
@@ -258,7 +271,8 @@ def update_critic(
                     _compute_categorical_td_target(
                         target_log_probs=_select_min_q_log_probs(nq[g], nlp[g]),
                         reward=batch["head_reward"][g], done=batch["head_done"][g],
-                        actor_entropy=next_actor_entropy, gamma=gamma**n_step,
+                        actor_entropy=next_actor_entropy,
+                        gamma=(cost_gamma if cost_gamma is not None and pxp.kinds[g] == "cost" else gamma) ** n_step,
                         num_bins=num_bins, min_v=min_v, max_v=max_v,
                     )
                     for g in range(G)
@@ -278,7 +292,12 @@ def update_critic(
         else:
             pred = pred_log_probs.view(pxp.G, 2, -1, num_bins)
             ce_loss = -(target_probs.unsqueeze(1) * pred).sum(dim=-1)            # (G, 2, B)
-        critic_loss = ce_loss.mean()
+        if pxp is not None and cost_mask is not None:
+            is_cost = torch.tensor([k == "cost" for k in pxp.kinds], device=ce_loss.device).view(-1, 1, 1)
+            wmask = torch.where(is_cost, cost_mask.view(1, 1, -1).to(ce_loss.dtype).expand_as(ce_loss), torch.ones_like(ce_loss))
+            critic_loss = (ce_loss * wmask).sum() / wmask.sum().clamp_min(1.0)
+        else:
+            critic_loss = ce_loss.mean()
 
     # Gradient step
     assert critic.optimizer is not None

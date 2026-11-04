@@ -63,3 +63,19 @@ pxp_critic_config: null
 # a separate never-overwritten buffer; each batch is demo_ratio demo rows, the rest online (RLPD). null = no demos.
 demo_path: null
 demo_ratio: 0.5
+
+# physical-exploration task-progress gate: the cost heads' actor weight times clip((m - lo) / (hi - lo), 0, 1), m = EMA
+# (rate per env step) of the online per-step reward in raw units. null = constant weights, unchanged.
+cost_weight_gate_lo: null
+cost_weight_gate_hi: null
+cost_weight_gate_rate: 0.0001
+cost_weight_gate_latch: false
+# physical-exploration warm-start aids (0 = off): first N agent updates without actor/temperature updates; cost heads'
+# actor weight ramped 0 -> 1 over this many env steps after the freeze.
+actor_freeze_updates: 0
+cost_weight_ramp_steps: 0
+init_replay_from: null
+# physical-exploration: per-step discount of the cost heads' TD targets (task head keeps gamma). null = gamma, unchanged.
+cost_head_gamma: null
+# physical-exploration: warm start from another run's snapshot dir (see FlashSACConfig.init_from). null = off.
+init_from: null
