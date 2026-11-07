@@ -109,6 +109,10 @@ class FlashSACConfig:
     init_replay_from: Optional[str] = None
     # physical-exploration: per-step discount of the cost heads' TD targets (the task head keeps gamma). null = gamma.
     cost_head_gamma: Optional[float] = None
+    # Explicit cost-only grid; all null retains the historical common predictor.
+    cost_critic_num_bins: Optional[int] = None
+    cost_critic_min_v: Optional[float] = None
+    cost_critic_max_v: Optional[float] = None
     cost_entropy_backup: bool = True  # historical soft cost target; suite explicitly disables it
     diagnose_support: bool = False
     # physical-exploration: warm start from another run's snapshot dir (actor.pt, critic.pt, target_critic.pt,
@@ -119,6 +123,21 @@ class FlashSACConfig:
     init_from: Optional[str] = None
 
 
+def categorical_supports(cfg, kinds):
+    """Resolve explicit cost grids without changing task or task-only models."""
+    cost = (cfg.cost_critic_num_bins, cfg.cost_critic_min_v, cfg.cost_critic_max_v)
+    if all(v is None for v in cost):
+        return None
+    if any(v is None for v in cost):
+        raise ValueError("set all three cost_critic grid fields together")
+    if cost[0] < 2 or not math.isfinite(cost[1]) or not math.isfinite(cost[2]) or cost[1] >= cost[2]:
+        raise ValueError("cost categorical grid needs >=2 atoms and finite increasing bounds")
+    if "cost" not in kinds:
+        return None  # plain remains the native two-critic task path
+    task = (cfg.critic_num_bins, cfg.critic_min_v, cfg.critic_max_v)
+    return tuple(cost if k == "cost" else task for k in kinds)
+
+
 def _init_flashsac_networks(
     actor_observation_dim: int,
     critic_observation_dim: int,
@@ -126,6 +145,7 @@ def _init_flashsac_networks(
     cfg: FlashSACConfig,
     device: torch.device,
     num_qs: int = 2,
+    head_supports=None,
 ) -> tuple[Network, Network, Network, Network]:
     # Create learning rate schedule
     warmup_cosine_decay_lr = warmup_cosine_decay_scheduler(
@@ -171,6 +191,7 @@ def _init_flashsac_networks(
         min_v=cfg.critic_min_v,
         max_v=cfg.critic_max_v,
         num_qs=num_qs,
+        head_supports=head_supports,
     ).to(device)
 
     critic_optimizer = optim.Adam(
@@ -200,6 +221,7 @@ def _init_flashsac_networks(
         min_v=cfg.critic_min_v,
         max_v=cfg.critic_max_v,
         num_qs=num_qs,
+        head_supports=head_supports,
     ).to(device)
     target_critic_net.load_state_dict(critic_net.state_dict())
     target_critic = Network(
@@ -359,6 +381,7 @@ def _update_networks(
         cost_gamma=cfg.cost_head_gamma,
         cost_entropy_backup=cfg.cost_entropy_backup,
         diagnose_support=cfg.diagnose_support,
+        head_supports=categorical_supports(cfg, ("task",) if pxp is None else pxp.kinds),
         cost_mask=cost_mask,
     )
 
@@ -485,6 +508,7 @@ class FlashSACAgent(BaseAgent[FlashSACConfig]):
             cfg=self._cfg,
             device=self._device,
             num_qs=2 if self._pxp is None else 2 * self._pxp.G,
+            head_supports=categorical_supports(self._cfg, ("task",) if self._pxp is None else self._pxp.kinds),
         )
         self._update_step = 0
         self._env_steps = 0                    # env transitions seen (for cost_weight_ramp_steps)
@@ -756,6 +780,25 @@ class FlashSACAgent(BaseAgent[FlashSACConfig]):
             return {k.replace("_orig_mod.", ""): v for k, v in sd.items()}
 
         actor_sd = load_sd("actor.pt"); critic_sd = load_sd("critic.pt"); target_sd = load_sd("target_critic.pt")
+        for net, sd in ((self._critic, critic_sd), (self._target_critic, target_sd)):
+            module = net_module(net)
+            if module.head_supports is not None:
+                # init_from is actor + task warm start, with all cost twins freshly initialized.
+                for key in list(sd):
+                    if key.startswith("predictor."):
+                        value = sd.pop(key)
+                        sd["head_predictors.0." + key[len("predictor."):]] = value if key.endswith("bin_values") else value[:2]
+                    elif key.startswith("head_predictors.") and not key.startswith("head_predictors.0."):
+                        del sd[key]
+                    elif not key.startswith("head_predictors."):
+                        sd[key] = sd[key][:2]
+                grid = sd.get("head_predictors.0.bin_values")
+                if grid is None or not torch.equal(grid.to(module.head_predictors[0].bin_values), module.head_predictors[0].bin_values):
+                    raise ValueError("init_from task categorical grid mismatch")
+            else:
+                grid = sd.get("predictor.bin_values")
+                if grid is None or not torch.equal(grid.to(module.predictor.bin_values), module.predictor.bin_values):
+                    raise ValueError("init_from categorical grid/layout mismatch")
         obs_old_actor = actor_sd["embedder.norm.weight"].numel()
         obs_old_critic = critic_sd["embedder.norm.weight"].shape[-1] - self._action_dim
         with torch.no_grad():
@@ -774,6 +817,16 @@ class FlashSACAgent(BaseAgent[FlashSACConfig]):
 
     def save(self, path: str) -> None:
         os.makedirs(path, exist_ok=True)
+        import json
+        from dataclasses import asdict
+        module = getattr(self._critic.network, "_orig_mod", self._critic.network)
+        with open(os.path.join(path, "categorical.json"), "w") as f:
+            metadata = module.categorical_metadata()
+            metadata["kinds"] = ["task"] if self._pxp is None else list(self._pxp.kinds)
+            metadata["names"] = ["task"] if self._pxp is None else list(self._pxp.names)
+            json.dump(metadata, f, indent=2)
+        with open(os.path.join(path, "agent_config.json"), "w") as f:
+            json.dump(asdict(self._cfg), f, indent=2)
         self._actor.save(os.path.join(path, "actor.pt"))
         self._critic.save(os.path.join(path, "critic.pt"))
         self._target_critic.save(os.path.join(path, "target_critic.pt"))
@@ -798,6 +851,11 @@ class FlashSACAgent(BaseAgent[FlashSACConfig]):
         print(f"\033[32m[FlashSAC]\033[0m Successfully saved replay buffer at {path}.")
 
     def load(self, path: str) -> None:
+        # Validate both scientific grids before mutating any live actor or critic.
+        for net, filename in ((self._critic, "critic.pt"), (self._target_critic, "target_critic.pt")):
+            state = torch.load(os.path.join(path, filename), map_location=self._device, weights_only=False)["network_state_dict"]
+            state = {k.replace("_orig_mod.", ""): v for k, v in state.items()}
+            getattr(net.network, "_orig_mod", net.network).validate_grid_state(state)
         load_optimizer = self._cfg.load_optimizer
         self._actor.load(os.path.join(path, "actor.pt"), load_optimizer=load_optimizer)
         self._critic.load(os.path.join(path, "critic.pt"), load_optimizer=load_optimizer)

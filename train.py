@@ -87,7 +87,8 @@ def _save_selected(path, agent, env, cfg, interaction_step, elapsed):
                 vector_interactions=interaction_step, learner_updates=agent._update_step,
                 elapsed_seconds=elapsed, phase="scratch_online", source=pxp.get("code"),
                 environment_recovery="cross_episode_only; fresh physical reset on resume",
-                monitor="fatigue_off_deterministic; not planned suite evaluation")
+                monitor="fatigue_off_deterministic; not planned suite evaluation",
+                categorical=json.loads((dest / "categorical.json").read_text()))
     (dest / "checkpoint.json").write_text(json.dumps(meta, indent=2))
     torch.save(dict(rng=_rng_state(), env_state=env.get_state()), dest / "history_state.pt")
     (dest / "COMPLETE").write_text("selected export complete\n")

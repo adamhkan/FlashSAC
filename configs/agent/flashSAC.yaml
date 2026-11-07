@@ -83,3 +83,8 @@ init_from: null
 # Explicit suite opt-ins; historical defaults preserved.
 cost_entropy_backup: true
 diagnose_support: false
+
+# All null: historical common grid. Explicit values split cost predictors only.
+cost_critic_num_bins: null
+cost_critic_min_v: null
+cost_critic_max_v: null

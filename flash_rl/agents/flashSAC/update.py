@@ -201,6 +201,7 @@ def update_critic(
     cost_mask: Optional[torch.Tensor] = None,
     cost_entropy_backup: bool = True,
     diagnose_support: bool = False,
+    head_supports=None,
 ) -> dict[str, torch.Tensor]:
     """Update critic network.
 
@@ -251,7 +252,10 @@ def update_critic(
                 training=True,
             )
             next_qs = qs_all.chunk(2, dim=1)[1]
-            next_q_log_probs = q_infos_all["log_prob"].chunk(2, dim=1)[1]
+            if head_supports is None:
+                next_q_log_probs = q_infos_all["log_prob"].chunk(2, dim=1)[1]
+            else:
+                next_head_log_probs = tuple(lp.chunk(2, dim=1)[1] for lp in q_infos_all["head_log_prob"])
             if pxp is None:
                 next_q_log_probs = _select_min_q_log_probs(next_qs, next_q_log_probs)
 
@@ -268,17 +272,20 @@ def update_critic(
                 )
             else:
                 G = pxp.G
-                nq, nlp = next_qs.view(G, 2, -1), next_q_log_probs.view(G, 2, -1, num_bins)
-                target_probs = torch.stack([
+                nq = next_qs.view(G, 2, -1)
+                nlp = (next_q_log_probs.view(G, 2, -1, num_bins) if head_supports is None
+                       else next_head_log_probs)
+                grids = ((num_bins, min_v, max_v),) * G if head_supports is None else head_supports
+                # Targets stay separate: no padded or fake categories.
+                target_probs = tuple(
                     _compute_categorical_td_target(
                         target_log_probs=_select_min_q_log_probs(nq[g], nlp[g]),
                         reward=batch["head_reward"][g], done=batch["head_done"][g],
                         actor_entropy=next_actor_entropy if cost_entropy_backup or pxp.kinds[g] != "cost" else torch.zeros_like(next_actor_entropy),
                         gamma=(cost_gamma if cost_gamma is not None and pxp.kinds[g] == "cost" else gamma) ** n_step,
-                        num_bins=num_bins, min_v=min_v, max_v=max_v,
-                    )
-                    for g in range(G)
-                ])                                                                   # (G, B, bins)
+                        num_bins=grids[g][0], min_v=grids[g][1], max_v=grids[g][2],
+                    ) for g in range(G)
+                )
             max_entropy_bonus = next_actor_entropy.max()
             # Unclipped target mass outside categorical support, plus endpoint occupancy.
             support_metrics = {}
@@ -291,11 +298,15 @@ def update_critic(
                 is_cost = pxp is not None and pxp.kinds[g] == "cost"
                 discount = cost_gamma if is_cost and cost_gamma is not None else gamma
                 entropy = next_actor_entropy if not is_cost or cost_entropy_backup else torch.zeros_like(next_actor_entropy)
-                bins = torch.linspace(min_v, max_v, num_bins, device=logp.device)
+                n, lo, hi = (num_bins, min_v, max_v) if pxp is None else grids[g]
+                bins = torch.linspace(lo, hi, n, device=logp.device)
                 values = r[:, None] + discount**n_step * (1-done[:, None].to(r.dtype)) * (bins[None] - entropy[:, None])
-                support_metrics[f"{kind}/target_below_support"] = (logp.exp() * (values < min_v)).sum(-1).mean()
-                support_metrics[f"{kind}/target_above_support"] = (logp.exp() * (values > max_v)).sum(-1).mean()
+                support_metrics[f"{kind}/target_below_support"] = (logp.exp() * (values < lo)).sum(-1).mean()
+                support_metrics[f"{kind}/target_above_support"] = (logp.exp() * (values > hi)).sum(-1).mean()
                 tp = target_probs if pxp is None else target_probs[g]
+                support_metrics[f"{kind}/target_lower_endpoint_mass"] = tp[:, 0].mean()
+                support_metrics[f"{kind}/target_upper_endpoint_mass"] = tp[:, -1].mean()
+                # Retained for old dashboards; endpoint occupancy is not clipping probability.
                 support_metrics[f"{kind}/target_endpoint_mass"] = (tp[:,0] + tp[:,-1]).mean()
 
         # Compute predicted q-value
@@ -304,13 +315,15 @@ def update_critic(
             actions=act_all,
             training=True,
         )
-        pred_log_probs = torch.chunk(pred_q_infos["log_prob"], 2, dim=1)[0]
-
         if pxp is None:
+            pred_log_probs = torch.chunk(pred_q_infos["log_prob"], 2, dim=1)[0]
             ce_loss = -(target_probs.unsqueeze(0) * pred_log_probs).sum(dim=-1)  # (2, B)
         else:
-            pred = pred_log_probs.view(pxp.G, 2, -1, num_bins)
-            ce_loss = -(target_probs.unsqueeze(1) * pred).sum(dim=-1)            # (G, 2, B)
+            pred = (pred_q_infos["log_prob"].chunk(2, dim=1)[0].view(pxp.G, 2, -1, num_bins)
+                    if head_supports is None else tuple(lp.chunk(2, dim=1)[0] for lp in pred_q_infos["head_log_prob"]))
+            # SUM over actual atoms, then the unchanged head/twin/sample reduction.
+            ce_loss = torch.stack([-(target_probs[g].unsqueeze(0) * pred[g]).sum(dim=-1)
+                                   for g in range(pxp.G)])  # (G, 2, B)
         if pxp is not None and cost_mask is not None:
             is_cost = torch.tensor([k == "cost" for k in pxp.kinds], device=ce_loss.device).view(-1, 1, 1)
             wmask = torch.where(is_cost, cost_mask.view(1, 1, -1).to(ce_loss.dtype).expand_as(ce_loss), torch.ones_like(ce_loss))

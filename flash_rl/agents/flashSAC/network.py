@@ -74,6 +74,7 @@ class FlashSACDoubleCritic(nn.Module):
         min_v: float,
         max_v: float,
         num_qs: int = 2,
+        head_supports: tuple[tuple[int, float, float], ...] | None = None,
     ):
         super().__init__()
         self.num_qs = num_qs
@@ -81,13 +82,17 @@ class FlashSACDoubleCritic(nn.Module):
         self.embedder = EnsembleFlashSACEmbedder(num_qs, input_dim, hidden_dim)
         self.encoder = nn.ModuleList([EnsembleFlashSACBlock(num_qs, hidden_dim) for _ in range(num_blocks)])
         self.post_norm = EnsembleUnitRMSNorm(num_qs, hidden_dim)
-        self.predictor = EnsembleCategoricalValue(
-            num_ensemble=num_qs,
-            hidden_dim=hidden_dim,
-            num_bins=num_bins,
-            min_v=min_v,
-            max_v=max_v,
-        )
+        self.head_supports = head_supports
+        if head_supports is None:
+            # Keep historical parameter names, initialization and rectangular output.
+            self.predictor = EnsembleCategoricalValue(num_qs, hidden_dim, num_bins, min_v, max_v)
+        else:
+            if num_qs != 2 * len(head_supports):
+                raise ValueError("each categorical head requires two critics")
+            self.head_predictors = nn.ModuleList([
+                EnsembleCategoricalValue(2, hidden_dim, n, lo, hi)
+                for n, lo, hi in head_supports
+            ])
 
     def forward(
         self,
@@ -101,8 +106,35 @@ class FlashSACDoubleCritic(nn.Module):
         for block in self.encoder:
             x = block(x, training)
         x = self.post_norm(x)
-        qs, infos = self.predictor(x, training)
-        return qs, infos
+        if self.head_supports is None:
+            return self.predictor(x, training)
+        outputs = [predictor(x[2*g:2*g+2], training)
+                   for g, predictor in enumerate(self.head_predictors)]
+        return torch.cat([q for q, _ in outputs], dim=0), {
+            "head_log_prob": tuple(info["log_prob"] for _, info in outputs)
+        }
+
+    def categorical_metadata(self):
+        predictors = ([self.predictor] * (self.num_qs // 2) if self.head_supports is None
+                      else self.head_predictors)
+        return dict(layout="common" if self.head_supports is None else "separate",
+                    initialization="orthogonal unit-normalized predictor weights; zero logit biases",
+                    heads=[dict(num_bins=p.bin_values.numel(),
+                                min_v=float(p.bin_values.flatten()[0]),
+                                max_v=float(p.bin_values.flatten()[-1]),
+                                atoms=p.bin_values.flatten().tolist()) for p in predictors])
+
+    def validate_grid_state(self, state):
+        # Grid buffers have scientific meaning even when their shapes match.
+        for key, expected in self.state_dict().items():
+            if key.endswith("bin_values"):
+                actual = state.get(key)
+                if actual is None or actual.shape != expected.shape or not torch.equal(actual.to(expected), expected):
+                    raise ValueError(f"categorical grid mismatch: {key}; reconstruct the saved architecture/grid")
+
+    def load_state_dict(self, state_dict, strict=True, assign=False):
+        self.validate_grid_state(state_dict)
+        return super().load_state_dict(state_dict, strict=strict, assign=assign)
 
 
 class FlashSACTemperature(nn.Module):
