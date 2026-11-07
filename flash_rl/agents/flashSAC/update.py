@@ -199,12 +199,14 @@ def update_critic(
     pxp: Any = None,
     cost_gamma: Optional[float] = None,
     cost_mask: Optional[torch.Tensor] = None,
+    cost_entropy_backup: bool = True,
+    diagnose_support: bool = False,
 ) -> dict[str, torch.Tensor]:
     """Update critic network.
 
     pxp: a pxp.critic CriticSpec or None (see update_actor). With a spec, one categorical target per head from that
     head's (normalised) reward and done in batch["head_reward"] / batch["head_done"], each against the min-twin of that
-    head; the entropy bonus enters every head's target, as vadar-public's sac_vadar (entropy_backup).
+    head. Historical defaults include entropy in every target; cost_entropy_backup=False excludes it only from costs.
     cost_gamma: if set, the per-step discount of the cost heads' targets (the task head keeps gamma).
     cost_mask: (B,) 1/0 per row; when given, the cost heads' loss counts only rows with 1 (init_replay_from).
 
@@ -271,13 +273,30 @@ def update_critic(
                     _compute_categorical_td_target(
                         target_log_probs=_select_min_q_log_probs(nq[g], nlp[g]),
                         reward=batch["head_reward"][g], done=batch["head_done"][g],
-                        actor_entropy=next_actor_entropy,
+                        actor_entropy=next_actor_entropy if cost_entropy_backup or pxp.kinds[g] != "cost" else torch.zeros_like(next_actor_entropy),
                         gamma=(cost_gamma if cost_gamma is not None and pxp.kinds[g] == "cost" else gamma) ** n_step,
                         num_bins=num_bins, min_v=min_v, max_v=max_v,
                     )
                     for g in range(G)
                 ])                                                                   # (G, B, bins)
             max_entropy_bonus = next_actor_entropy.max()
+            # Unclipped target mass outside categorical support, plus endpoint occupancy.
+            support_metrics = {}
+            groups = range(1 if pxp is None else pxp.G)
+            for g in groups if diagnose_support else ():
+                kind = "task" if pxp is None else pxp.names[g]
+                logp = next_q_log_probs if pxp is None else _select_min_q_log_probs(nq[g], nlp[g])
+                r = batch["reward"] if pxp is None else batch["head_reward"][g]
+                done = batch["terminated"] if pxp is None else batch["head_done"][g]
+                is_cost = pxp is not None and pxp.kinds[g] == "cost"
+                discount = cost_gamma if is_cost and cost_gamma is not None else gamma
+                entropy = next_actor_entropy if not is_cost or cost_entropy_backup else torch.zeros_like(next_actor_entropy)
+                bins = torch.linspace(min_v, max_v, num_bins, device=logp.device)
+                values = r[:, None] + discount**n_step * (1-done[:, None].to(r.dtype)) * (bins[None] - entropy[:, None])
+                support_metrics[f"{kind}/target_below_support"] = (logp.exp() * (values < min_v)).sum(-1).mean()
+                support_metrics[f"{kind}/target_above_support"] = (logp.exp() * (values > max_v)).sum(-1).mean()
+                tp = target_probs if pxp is None else target_probs[g]
+                support_metrics[f"{kind}/target_endpoint_mass"] = (tp[:,0] + tp[:,-1]).mean()
 
         # Compute predicted q-value
         pred_qs_all, pred_q_infos = critic(
@@ -321,6 +340,7 @@ def update_critic(
     update_info = {
         "loss": critic_loss,
         "max_entropy_bonus": max_entropy_bonus,
+        **support_metrics,
     }
     update_info = add_prefix_to_keys(update_info, "critic")
 

@@ -109,6 +109,8 @@ class FlashSACConfig:
     init_replay_from: Optional[str] = None
     # physical-exploration: per-step discount of the cost heads' TD targets (the task head keeps gamma). null = gamma.
     cost_head_gamma: Optional[float] = None
+    cost_entropy_backup: bool = True  # historical soft cost target; suite explicitly disables it
+    diagnose_support: bool = False
     # physical-exploration: warm start from another run's snapshot dir (actor.pt, critic.pt, target_critic.pt,
     # temperature.pt, reward_normalizer.pt). The actor and the task head's twin critics (members 0, 1) are loaded with
     # their input layers padded for extra observation dims (zero linear columns, neutral input-norm entries); extra
@@ -355,6 +357,8 @@ def _update_networks(
         grad_scaler=grad_scaler,
         pxp=pxp,
         cost_gamma=cfg.cost_head_gamma,
+        cost_entropy_backup=cfg.cost_entropy_backup,
+        diagnose_support=cfg.diagnose_support,
         cost_mask=cost_mask,
     )
 
@@ -657,8 +661,17 @@ class FlashSACAgent(BaseAgent[FlashSACConfig]):
             update_info["demo/batch_online_rows"] = float(n_online)
             update_info["demo/batch_demo_reward_mean"] = batch["reward"][n_online:].mean().item()   # normalised
             update_info["demo/batch_online_reward_mean"] = batch["reward"][:n_online].mean().item()
+        if self.reward_normalizer is not None:
+            inverse_d = self.reward_normalizer.normalize_rewards(torch.ones(1, device=self._device)).item()
+            update_info["normalization/D_task"] = 1.0 / inverse_d
+            if self._pxp is not None:
+                for g, kind in enumerate(self._pxp.kinds):
+                    if kind == "cost":
+                        update_info[f"cost/{self._pxp.names[g]}/learner_scaled_mean"] = -batch["head_reward"][g].mean().item()
         if self._gate_on:
             update_info["cost_gate/gate"] = self._cost_gate()
+            update_info["cost_gate/exposed"] = float(self._cost_gate() > 0)
+            update_info["cost_gate/fully_open"] = float(self._cost_gate() == 1)
             update_info["cost_gate/reward_mean"] = float("nan") if self._reward_mean is None else self._reward_mean
         if self._cfg.actor_freeze_updates > 0:
             update_info["actor/frozen"] = float(frozen)

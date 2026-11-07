@@ -79,3 +79,7 @@ init_replay_from: null
 cost_head_gamma: null
 # physical-exploration: warm start from another run's snapshot dir (see FlashSACConfig.init_from). null = off.
 init_from: null
+
+# Explicit suite opt-ins; historical defaults preserved.
+cost_entropy_backup: true
+diagnose_support: false

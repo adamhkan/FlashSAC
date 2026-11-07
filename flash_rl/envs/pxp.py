@@ -30,6 +30,8 @@ class PxpVectorEnv(VectorEnv):
         env_cfg = dict(cfg["env"])
         if eval_mode:                           # evaluation worlds start from the benchmark inits only (no demo starts)
             env_cfg.pop("demo_starts", None)
+        self._h1_ema = (body.get("fatigue") or {}).get("model") == "directional_torque_ema"
+        self._critic_history = 24 if (body.get("suite_cost") or {}).get("arm") == "torque_jerk" else 0
         self._env = make_env(env_cfg, num_envs, seed=seed, body=body)
         self.num_envs = int(num_envs)
         obs_shape = self._env.spec.obs["state"][0]
@@ -41,6 +43,7 @@ class PxpVectorEnv(VectorEnv):
         inputs = (cfg.get("critic") or {}).get("inputs") or {}
         if inputs.get("actor") == ["state_without_fatigue"]:
             actor_dim -= self._env.fatigue_width
+        actor_dim -= self._critic_history
         self.env_info = {"actor_observation_size": (actor_dim,)}
         self.max_episode_steps = self._env.spec.max_steps
         self.head_spec = getattr(self._env, "head_spec", None)
@@ -49,9 +52,12 @@ class PxpVectorEnv(VectorEnv):
 
     def reset(self, *, seed=None, options=None):
         obs = self._env.reset()["state"]
-        return np.array(obs, dtype=np.float32), dict(self.env_info)
+        self._observations = np.array(obs, dtype=np.float32)
+        return self._observations.copy(), dict(self.env_info)
 
     def step(self, actions):
+        if self._h1_ema:
+            self._env.begin_chunk(np.ones(self.num_envs, int), np.arange(self.num_envs), self._observations)
         obs, reward, terminated, truncated, info = self._env.step(np.asarray(actions, dtype=np.float32))
         obs = np.array(obs["state"], dtype=np.float32)
         terminated = np.asarray(terminated, dtype=bool)
@@ -65,6 +71,10 @@ class PxpVectorEnv(VectorEnv):
             out["final_info"] = {"success": out["success"].copy()}
             fresh = np.asarray(self._env.reset(np.flatnonzero(done))["state"], dtype=np.float32)
             obs[done] = fresh[done]
+        self._observations = obs.copy()
+        for key in ("suite_raw_costs", "suite_normalized_costs", "suite_cost"):
+            if key in info:
+                out[key] = np.asarray(info[key]).copy()
         return obs, np.asarray(reward, dtype=np.float32), terminated, truncated, out
 
     def get_state(self):

@@ -69,6 +69,30 @@ def _load_resume(resume_dir: str, agent, train_env) -> int:
     return int(meta["interaction_step"])
 
 
+def _save_selected(path, agent, env, cfg, interaction_step, elapsed):
+    """Immutable evaluation export, without the replay buffer; full recovery stays in resume/."""
+    import json
+    from dataclasses import asdict
+    from pathlib import Path
+    dest = Path(path)
+    if dest.exists():
+        raise FileExistsError(f"retained checkpoint already exists: {dest}")
+    dest.mkdir(parents=True)
+    agent.save(str(dest))
+    pxp = json.loads(Path(cfg.env.pxp_config).read_text())
+    (dest / "pxp_config.json").write_text(json.dumps(pxp, indent=2))
+    (dest / "agent_config.json").write_text(json.dumps(asdict(agent._cfg), indent=2))
+    (dest / "trainer_config.yaml").write_text(OmegaConf.to_yaml(cfg))
+    meta = dict(physical_transitions=interaction_step * cfg.num_train_envs,
+                vector_interactions=interaction_step, learner_updates=agent._update_step,
+                elapsed_seconds=elapsed, phase="scratch_online", source=pxp.get("code"),
+                environment_recovery="cross_episode_only; fresh physical reset on resume",
+                monitor="fatigue_off_deterministic; not planned suite evaluation")
+    (dest / "checkpoint.json").write_text(json.dumps(meta, indent=2))
+    torch.save(dict(rng=_rng_state(), env_state=env.get_state()), dest / "history_state.pt")
+    (dest / "COMPLETE").write_text("selected export complete\n")
+
+
 def run(args: argparse.Namespace) -> None:
     ###############################
     # configs
@@ -119,7 +143,7 @@ def run(args: argparse.Namespace) -> None:
     #   we opted not to fully modularize the network for the sake of readability.
     # Therefore, for each algorithm, the network is implemented within its respective directory.
 
-    _, env_info = train_env.reset()
+    initial_observations, env_info = train_env.reset()
     agent = create_agent(
         observation_space=observation_space,
         action_space=action_space,
@@ -132,6 +156,8 @@ def run(args: argparse.Namespace) -> None:
     #############################
 
     logger = create_logger(cfg)
+    import time
+    training_started = time.monotonic()
 
     # load model if given
     script_dir = os.path.dirname(os.path.abspath(sys.argv[0]))
@@ -155,13 +181,16 @@ def run(args: argparse.Namespace) -> None:
         # initial evaluation
         eval_info = evaluate(agent, eval_env, cfg.num_eval_episodes, cfg.env.env_type)
         video_info = record_video(agent, record_env, cfg.num_record_episodes, cfg.env.env_type)
-        logger.update_metric(**eval_info)
+        logger.update_metric(**({f"monitor_fatigue_off_deterministic/{k}":v for k,v in eval_info.items()} if cfg.get("pxp_suite") else eval_info))
         logger.update_metric(**video_info)
         logger.log_metric(step=0)
         logger.reset()
 
     # start training
-    observations, env_infos = train_env.reset()
+    if cfg.get("pxp_suite") and not resumed:
+        observations, env_infos = initial_observations, env_info
+    else:
+        observations, env_infos = train_env.reset()
     actions: Optional[Tensor] = None
     transition: Optional[dict[str, Tensor]] = {"next_observation": observations} if resumed else None
     update_counter = 0
@@ -186,6 +215,14 @@ def run(args: argparse.Namespace) -> None:
             if terminateds[env_idx] or truncateds[env_idx]:
                 next_buffer_observations[env_idx] = env_infos["final_obs"][env_idx]
 
+        if cfg.get("pxp_suite"):
+            for key in ("suite_raw_costs", "suite_normalized_costs"):
+                if key in env_infos:
+                    labels = ("ema", "mf", "torque", "jerk") if key == "suite_raw_costs" else ("ema", "mf", "torque_jerk")
+                    for column, label in enumerate(labels):
+                        values = np.asarray(env_infos[key])[:, column]
+                        logger.update_metric(**{f"cost/{key}/{label}_mean": float(values.mean()),
+                                                f"cost/{key}/{label}_max": float(values.max())})
         if "episode_info" in env_infos:
             logger.update_metric(**env_infos["episode_info"])
 
@@ -215,7 +252,7 @@ def run(args: argparse.Namespace) -> None:
             # evaluation
             if cfg.evaluation_per_interaction_step and interaction_step % cfg.evaluation_per_interaction_step == 0:
                 eval_info = evaluate(agent, eval_env, cfg.num_eval_episodes, cfg.env.env_type)
-                logger.update_metric(**eval_info)
+                logger.update_metric(**({f"monitor_fatigue_off_deterministic/{k}":v for k,v in eval_info.items()} if cfg.get("pxp_suite") else eval_info))
 
             # metrics
             if cfg.metrics_per_interaction_step and interaction_step % cfg.metrics_per_interaction_step == 0:
@@ -229,6 +266,10 @@ def run(args: argparse.Namespace) -> None:
 
             # logging
             if cfg.logging_per_interaction_step and interaction_step % cfg.logging_per_interaction_step == 0:
+                if cfg.get("pxp_suite"):
+                    logger.update_metric(**{"training/physical_transitions": int(env_step),
+                         "training/vector_interactions": int(interaction_step), "training/learner_updates": int(agent._update_step),
+                         "training/wall_seconds": time.monotonic()-training_started})
                 logger.log_metric(step=env_step)
                 logger.reset()
 
@@ -245,6 +286,13 @@ def run(args: argparse.Namespace) -> None:
                 save_path = os.path.join(save_path_base, f"step{interaction_step}")
                 agent.save_replay_buffer(save_path)
 
+        if cfg.get("pxp_suite") and env_step in cfg.get("retained_transitions", []):
+            selected_path = os.path.join(save_path_base, f"transitions_{env_step}")
+            if resumed and os.path.isfile(os.path.join(selected_path, "COMPLETE")):
+                print(f"Preserving immutable selected checkpoint from preceding leg: {selected_path}",flush=True)
+            else:
+                _save_selected(selected_path, agent, train_env, cfg,
+                               interaction_step, time.monotonic()-training_started)
         # resume snapshot (patch 3), also before training starts so a preempted warm-up is not repeated
         if resume_dir is not None and cfg.get("resume_every") and interaction_step % cfg.resume_every == 0:
             _save_resume(resume_dir, agent, train_env, interaction_step)
@@ -252,14 +300,21 @@ def run(args: argparse.Namespace) -> None:
     # final evaluation
     eval_info = evaluate(agent, eval_env, cfg.num_eval_episodes, cfg.env.env_type)
     video_info = record_video(agent, record_env, cfg.num_record_episodes, cfg.env.env_type)
-    logger.update_metric(**eval_info)
+    logger.update_metric(**({f"monitor_fatigue_off_deterministic/{k}":v for k,v in eval_info.items()} if cfg.get("pxp_suite") else eval_info))
     logger.update_metric(**video_info)
+    if cfg.get("pxp_suite"):
+        logger.update_metric(**{"training/physical_transitions": int(env_step),
+            "training/vector_interactions": int(env_step//cfg.num_train_envs), "training/learner_updates": int(agent._update_step),
+            "training/wall_seconds": time.monotonic()-training_started})
     logger.log_metric(step=env_step)
     logger.reset()
 
     train_env.close()
     eval_env.close()
-    record_env.close()
+    if record_env is not eval_env:
+        record_env.close()
+    if hasattr(logger, "finish"):
+        logger.finish()
 
 
 if __name__ == "__main__":

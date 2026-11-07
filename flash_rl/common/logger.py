@@ -15,10 +15,25 @@ class WandbTrainerLogger:
             project=cfg.project_name,
             entity=cfg.entity_name,
             group=cfg.group_name,
+            name=cfg.exp_name,
+            mode="online" if cfg.get("pxp_suite") else None,
             config=dict_cfg,  # type: ignore
         )
+        if cfg.get("pxp_suite"):
+            import json
+            from pathlib import Path
+            config = json.loads(Path(cfg.env.pxp_config).read_text())
+            wandb.config.update({"pxp": config})
+            run = wandb.run
+            if run is None:
+                raise RuntimeError("online W&B tracking must initialize before suite training")
+            (Path(cfg.env.pxp_config).parent / "wandb-run.json").write_text(json.dumps(
+                {"id": run.id, "url": run.url, "entity": run.entity, "project": run.project}, indent=2))
         self.media_dict: dict[str, Any] = {}
         self.reset()
+
+    def finish(self):
+        self._wandb.finish()
 
     def update_metric(self, **kwargs: Any) -> None:
         for k, v in kwargs.items():
