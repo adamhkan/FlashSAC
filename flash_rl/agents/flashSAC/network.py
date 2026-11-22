@@ -75,13 +75,18 @@ class FlashSACDoubleCritic(nn.Module):
         max_v: float,
         num_qs: int = 2,
         head_supports: tuple[tuple[int, float, float], ...] | None = None,
+        shared_backbone: bool = False,
     ):
         super().__init__()
-        self.num_qs = num_qs
+        self.num_qs = num_qs  # head-major: task twins, then each cost head's twins
+        self.shared_backbone = shared_backbone
+        if shared_backbone and (num_qs < 4 or num_qs % 2):
+            raise ValueError("shared backbone requires at least two heads with two independent twins")
+        self.num_backbones = 2 if shared_backbone else num_qs
 
-        self.embedder = EnsembleFlashSACEmbedder(num_qs, input_dim, hidden_dim)
-        self.encoder = nn.ModuleList([EnsembleFlashSACBlock(num_qs, hidden_dim) for _ in range(num_blocks)])
-        self.post_norm = EnsembleUnitRMSNorm(num_qs, hidden_dim)
+        self.embedder = EnsembleFlashSACEmbedder(self.num_backbones, input_dim, hidden_dim)
+        self.encoder = nn.ModuleList([EnsembleFlashSACBlock(self.num_backbones, hidden_dim) for _ in range(num_blocks)])
+        self.post_norm = EnsembleUnitRMSNorm(self.num_backbones, hidden_dim)
         self.head_supports = head_supports
         if head_supports is None:
             # Keep historical parameter names, initialization and rectangular output.
@@ -101,11 +106,15 @@ class FlashSACDoubleCritic(nn.Module):
         training: bool,
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
         x = torch.cat((observations, actions), dim=-1)  # [B, in_dim]
-        x = x.unsqueeze(0).expand(self.num_qs, -1, -1)  # [num_qs, B, in_dim]
+        x = x.unsqueeze(0).expand(self.num_backbones, -1, -1)  # [num_qs, B, in_dim]
         x = self.embedder(x, training)
         for block in self.encoder:
             x = block(x, training)
         x = self.post_norm(x)
+        if self.shared_backbone:
+            # Repeat only features, never parameters: both TD objectives backpropagate
+            # into the same twin's trunk. The two twins remain independent.
+            x = x.repeat(self.num_qs // 2, 1, 1)
         if self.head_supports is None:
             return self.predictor(x, training)
         outputs = [predictor(x[2*g:2*g+2], training)
@@ -117,7 +126,10 @@ class FlashSACDoubleCritic(nn.Module):
     def categorical_metadata(self):
         predictors = ([self.predictor] * (self.num_qs // 2) if self.head_supports is None
                       else self.head_predictors)
-        return dict(layout="common" if self.head_supports is None else "separate",
+        return dict(architecture="shared_task_cost_twins" if self.shared_backbone else "independent_head_twins",
+                    num_qs=self.num_qs, num_backbones=self.num_backbones,
+                    output_order="head_major_twins", shared_backbone=self.shared_backbone,
+                    layout="common" if self.head_supports is None else "separate",
                     initialization="orthogonal unit-normalized predictor weights; zero logit biases",
                     heads=[dict(num_bins=p.bin_values.numel(),
                                 min_v=float(p.bin_values.flatten()[0]),
@@ -125,6 +137,10 @@ class FlashSACDoubleCritic(nn.Module):
                                 atoms=p.bin_values.flatten().tolist()) for p in predictors])
 
     def validate_grid_state(self, state):
+        # Trunk shape distinguishes sharing from independent heads before weights mutate.
+        key = "embedder.norm.weight"
+        if key not in state or state[key].shape != self.embedder.norm.weight.shape:
+            raise ValueError("critic backbone mismatch; reconstruct the saved architecture")
         # Grid buffers have scientific meaning even when their shapes match.
         for key, expected in self.state_dict().items():
             if key.endswith("bin_values"):

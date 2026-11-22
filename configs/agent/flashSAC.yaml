@@ -58,6 +58,8 @@ load_reward_normalizer: true
 # physical-exploration patch 2: path to a pxp run's pxp_config.json; its critic block composes the critic over the env's
 # head signals (pxp.critic). null = this repository's own double critic, unchanged.
 pxp_critic_config: null
+# Opt-in sharing within each twin; historical independent heads stay default.
+critic_shared_backbone: false
 
 # physical-exploration patch 4: .npz of demo transitions (physical-exploration tools/export_demos_flashsac.py), kept in
 # a separate never-overwritten buffer; each batch is demo_ratio demo rows, the rest online (RLPD). null = no demos.
@@ -74,6 +76,8 @@ cost_weight_gate_latch: false
 # actor weight ramped 0 -> 1 over this many env steps after the freeze.
 actor_freeze_updates: 0
 cost_weight_ramp_steps: 0
+# null preserves the freeze-relative ramp; explicit start counts all physical training transitions from run start.
+cost_weight_ramp_start_steps: null
 init_replay_from: null
 # physical-exploration: per-step discount of the cost heads' TD targets (task head keeps gamma). null = gamma, unchanged.
 cost_head_gamma: null

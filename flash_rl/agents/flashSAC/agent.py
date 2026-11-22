@@ -81,6 +81,8 @@ class FlashSACConfig:
     # physical-exploration patch 2: path of a pxp run's pxp_config.json whose `critic` block (pxp.critic) composes the
     # critic over the env's head signals; null = this repository's own double critic, unchanged.
     pxp_critic_config: Optional[str] = None
+    # Two independent trunks, each shared across composed task/cost predictors.
+    critic_shared_backbone: bool = False
 
     # physical-exploration patch 4: demonstrations, RLPD-style symmetric sampling. demo_path is an .npz of demo
     # transitions (tools/export_demos_flashsac.py) held in a separate buffer that is never overwritten; each update's
@@ -103,6 +105,10 @@ class FlashSACConfig:
     # a ramp from 0 to 1 over this many env steps after the freeze ends (0 while frozen); composes with the gate. 0 = off.
     actor_freeze_updates: int = 0
     cost_weight_ramp_steps: int = 0
+    # Opt-in run-start physical-transition schedule, replacing the reward gate and freeze-relative ramp.
+    # None preserves historical behavior. Counts include every training world and survive native recovery.
+    # Initial actor/temperature freeze is independent: the physical clock advances during that freeze.
+    cost_weight_ramp_start_steps: Optional[int] = None
     # init_replay_from: a replay_buffer.pt of the init_from run (narrower observation, task head only) loaded at a fresh
     # start with the new observation dims zero-padded; a trailing "valid" column in the stored heads marks those rows (0)
     # so the cost heads' TD loss ignores them (new rows: 1). null = fresh buffer, unchanged.
@@ -192,6 +198,7 @@ def _init_flashsac_networks(
         max_v=cfg.critic_max_v,
         num_qs=num_qs,
         head_supports=head_supports,
+        shared_backbone=cfg.critic_shared_backbone,
     ).to(device)
 
     critic_optimizer = optim.Adam(
@@ -222,6 +229,7 @@ def _init_flashsac_networks(
         max_v=cfg.critic_max_v,
         num_qs=num_qs,
         head_supports=head_supports,
+        shared_backbone=cfg.critic_shared_backbone,
     ).to(device)
     target_critic_net.load_state_dict(critic_net.state_dict())
     target_critic = Network(
@@ -488,12 +496,22 @@ class FlashSACAgent(BaseAgent[FlashSACConfig]):
         assert cfg.cost_head_gamma is None or (self._pxp is not None and 0.0 <= cfg.cost_head_gamma < 1.0), \
             "cost_head_gamma needs a composed critic with cost heads and a value in [0, 1)"
         self._gate_on = cfg.cost_weight_gate_lo is not None or cfg.cost_weight_gate_hi is not None
+        if cfg.cost_weight_ramp_start_steps is not None:
+            assert cfg.cost_weight_ramp_start_steps >= 0 and cfg.cost_weight_ramp_steps > 0, \
+                "physical-transition ramp needs a nonnegative start and positive duration"
+            assert not self._gate_on, \
+                "physical-transition ramp replaces the reward gate; actor freezing is independent"
         self._reward_mean: Optional[float] = None
         self._gate_max: float = 0.0
         if self._gate_on:
             assert cfg.cost_weight_gate_lo is not None and cfg.cost_weight_gate_hi is not None, "set both gate bounds"
             assert cfg.cost_weight_gate_hi > cfg.cost_weight_gate_lo, "cost_weight_gate_hi must exceed lo"
             assert self._pxp is not None and "cost" in self._pxp.kinds, "the cost-weight gate needs a pxp critic with a cost head"
+
+        if cfg.critic_shared_backbone and (self._pxp is None or "cost" not in self._pxp.kinds):
+            raise ValueError("shared critic requires composed task and cost heads")
+        if cfg.critic_shared_backbone and cfg.init_from:
+            raise ValueError("shared critic starts from scratch; independent-critic warm starts are unsupported")
 
         # Initialize networks
         (
@@ -653,7 +671,8 @@ class FlashSACAgent(BaseAgent[FlashSACConfig]):
 
         # Update step
         frozen = self._update_step < self._cfg.actor_freeze_updates
-        if not frozen and self._cfg.cost_weight_ramp_steps > 0 and self._ramp_start is None:
+        if (self._cfg.cost_weight_ramp_start_steps is None and not frozen
+                and self._cfg.cost_weight_ramp_steps > 0 and self._ramp_start is None):
             self._ramp_start = self._env_steps
         ramp = self._cost_ramp(frozen)
         cost_mult = (self._cost_gate() if self._gate_on else 1.0) * ramp
@@ -705,6 +724,9 @@ class FlashSACAgent(BaseAgent[FlashSACConfig]):
         return update_info
 
     def _cost_ramp(self, frozen: bool) -> float:
+        if self._cfg.cost_weight_ramp_start_steps is not None:
+            return float(min(max((self._env_steps - self._cfg.cost_weight_ramp_start_steps)
+                                 / self._cfg.cost_weight_ramp_steps, 0.0), 1.0))
         if self._cfg.cost_weight_ramp_steps <= 0:
             return 1.0
         if frozen or self._ramp_start is None:
@@ -862,17 +884,20 @@ class FlashSACAgent(BaseAgent[FlashSACConfig]):
         self._target_critic.load(os.path.join(path, "target_critic.pt"), load_optimizer=False)
         self._temperature.load(os.path.join(path, "temperature.pt"), load_optimizer=load_optimizer)
 
-        # Load agent-level optimizer state
-        if load_optimizer:
+        # The run-start transition counter belongs to the scientific schedule, even when optimizer loading is off.
+        if load_optimizer or self._cfg.cost_weight_ramp_start_steps is not None:
             agent_state_path = os.path.join(path, "agent_state.pt")
             assert os.path.exists(agent_state_path)
             agent_state = torch.load(agent_state_path, map_location=self._device)
-            self._update_step = agent_state["update_step"]
-            self._grad_scaler.load_state_dict(agent_state["grad_scaler_state_dict"])
+            if load_optimizer:
+                self._update_step = agent_state["update_step"]
+                self._grad_scaler.load_state_dict(agent_state["grad_scaler_state_dict"])
             if self._gate_on:
                 self._reward_mean = agent_state.get("reward_mean")
                 self._gate_max = float(agent_state.get("gate_max", 0.0))
-            self._env_steps = int(agent_state.get("env_steps", 0))
+            # A declared physical schedule must never silently restart from zero on a checkpoint lacking its count.
+            self._env_steps = int(agent_state["env_steps"] if self._cfg.cost_weight_ramp_start_steps is not None
+                                  else agent_state.get("env_steps", 0))
             self._ramp_start = agent_state.get("ramp_start")
 
         if self._cfg.load_reward_normalizer:

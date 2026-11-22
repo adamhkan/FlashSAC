@@ -1,7 +1,38 @@
 from typing import Any, Optional
+import json
+import warnings
+from pathlib import Path
 
 import numpy as np
 from omegaconf import OmegaConf
+
+
+def _pxp_logging_config(cfg: Any) -> dict:
+    """Record native configuration and the actual PxpVectorEnv evaluation overrides."""
+    if cfg.env.env_type != "pxp":
+        return {}
+    try:
+        pxp = json.loads(Path(cfg.env.pxp_config).read_text())
+        monitor = (pxp.get("suite") or {}).get("monitor") or {}
+        fatigue = (pxp.get("body") or {}).get("fatigue") or {}
+        evaluation = {
+            "primary_metric": "eval/success_rate",
+            "native_success_field": "avg_success_once",
+            "success_once_definition": "Fraction (0..1) of evaluated episodes with success on any step through termination or truncation.",
+            "num_episodes": cfg.num_eval_episodes,
+            "num_envs": cfg.num_eval_envs,
+            "policy_training": False,
+            "fatigue_enabled": bool(fatigue.get("enabled", False) and monitor.get("fatigue_active", False)),
+            "reset_session_on_eval_reset": monitor.get("history") == "fresh_each_case",
+            "history_reset_scope": "If enabled: each evaluate vector batch and final reset. Otherwise native task resets only. In both cases native session schedules and within-batch autoresets apply; see pxp.body.fatigue.",
+            "demo_starts": False,
+        }
+        if cfg.agent.agent_type == "flashSAC":
+            evaluation["deterministic"] = True  # sample_actions(training=False) uses temperature=0
+        return {"pxp": pxp, "evaluation": evaluation}
+    except Exception as exc:
+        warnings.warn(f"Optional pxp logging configuration unavailable: {exc}")
+        return {}
 
 
 class WandbTrainerLogger:
@@ -19,16 +50,21 @@ class WandbTrainerLogger:
             mode="online" if cfg.get("pxp_suite") else None,
             config=dict_cfg,  # type: ignore
         )
+        if cfg.get("pxp_suite") and wandb.run is None:
+            raise RuntimeError("online W&B tracking must initialize before suite training")
+        logging_config = _pxp_logging_config(cfg)
+        if logging_config:
+            try:
+                wandb.config.update(logging_config)
+            except Exception as exc:
+                warnings.warn(f"Optional pxp W&B configuration upload unavailable: {exc}")
         if cfg.get("pxp_suite"):
-            import json
-            from pathlib import Path
-            config = json.loads(Path(cfg.env.pxp_config).read_text())
-            wandb.config.update({"pxp": config})
             run = wandb.run
-            if run is None:
-                raise RuntimeError("online W&B tracking must initialize before suite training")
-            (Path(cfg.env.pxp_config).parent / "wandb-run.json").write_text(json.dumps(
-                {"id": run.id, "url": run.url, "entity": run.entity, "project": run.project}, indent=2))
+            try:
+                (Path(cfg.env.pxp_config).parent / "wandb-run.json").write_text(json.dumps(
+                    {"id": run.id, "url": run.url, "entity": run.entity, "project": run.project}, indent=2))
+            except Exception as exc:
+                warnings.warn(f"Optional W&B run reference file unavailable: {exc}")
         self.media_dict: dict[str, Any] = {}
         self.reset()
 
@@ -65,6 +101,12 @@ class TensorboardTrainerLogger:
         log_dir = cfg.log_dir if cfg.get("log_dir") else f"runs/{cfg.group_name}/{cfg.exp_name}/{cfg.env.env_name}_seed{cfg.seed}_{timestamp}"
         self.writer = SummaryWriter(log_dir=log_dir)  # type: ignore[no-untyped-call]
         self.writer.add_text("config", OmegaConf.to_yaml(cfg))  # type: ignore[no-untyped-call]
+        logging_config = _pxp_logging_config(cfg)
+        if logging_config:
+            try:
+                self.writer.add_text("pxp_config", json.dumps(logging_config, indent=2))
+            except Exception as exc:
+                warnings.warn(f"Optional pxp TensorBoard configuration unavailable: {exc}")
         self.media_dict: dict[str, Any] = {}
         self.reset()
 

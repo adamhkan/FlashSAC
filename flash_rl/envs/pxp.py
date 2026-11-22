@@ -25,8 +25,13 @@ class PxpVectorEnv(VectorEnv):
         with open(pxp_config) as f:
             cfg = json.load(f)
         body = dict(cfg.get("body") or {})
-        if eval_mode and body.get("fatigue"):   # evaluation worlds: same observation layout, fatigue off (as OGPO's eval env)
-            body["fatigue"] = dict(body["fatigue"], enabled=False, log_dir=None)
+        monitor = (cfg.get("suite") or {}).get("monitor") or {}
+        self._fresh_eval_history = eval_mode and monitor.get("history") == "fresh_each_case"
+        if eval_mode and body.get("fatigue"):
+            # Legacy runs retain their explicit fatigue-off auxiliary monitor.
+            body["fatigue"] = dict(body["fatigue"], log_dir=None)
+            if not monitor.get("fatigue_active", False):
+                body["fatigue"]["enabled"] = False
         env_cfg = dict(cfg["env"])
         if eval_mode:                           # evaluation worlds start from the benchmark inits only (no demo starts)
             env_cfg.pop("demo_starts", None)
@@ -51,6 +56,9 @@ class PxpVectorEnv(VectorEnv):
             self.env_info["head_spec"] = [list(h) for h in self.head_spec]
 
     def reset(self, *, seed=None, options=None):
+        if self._fresh_eval_history:
+            # Each reported case starts fresh; native same-step resets remain unchanged.
+            self._env.raw.reset_session()
         obs = self._env.reset()["state"]
         self._observations = np.array(obs, dtype=np.float32)
         return self._observations.copy(), dict(self.env_info)

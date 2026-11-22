@@ -125,8 +125,10 @@ def update_actor(
             actions=actions,
             training=False,
         )
+        head_q_metrics = {}
         if pxp is None:
             q = torch.minimum(qs[0], qs[1])
+            head_q_metrics = {"task/q": q.mean().detach(), "task/weighted_q": q.mean().detach(), "cost_penalty_q": q.new_zeros(())}
         else:
             from pxp.critic import torch_face as C
             q_h = qs.view(pxp.G, 2, -1).min(dim=1).values                       # (G, B)
@@ -136,6 +138,12 @@ def update_actor(
                 w_h = torch.where(is_cost, w_h * cost_gate, w_h)
                 gate_info = {"cost_weight": w_h[is_cost.expand_as(w_h)].mean().detach()}
             q = C.aggregate(q_h, w_h)
+            # Exact existing actor forward, min twins and live weights; no new samples.
+            for g, name in enumerate(pxp.names):
+                head_q_metrics[f"{name}/q"] = q_h[g].mean().detach()
+                head_q_metrics[f"{name}/weighted_q"] = (w_h[g] * q_h[g]).mean().detach()
+            cost_rows = torch.tensor([k == "cost" for k in pxp.kinds], device=q_h.device)
+            head_q_metrics["cost_penalty_q"] = -(w_h[cost_rows] * q_h[cost_rows]).sum(dim=0).mean().detach()
         critic.network.requires_grad_(True)
 
         temp_value = temperature().detach()
@@ -174,6 +182,7 @@ def update_actor(
         "loss": actor_loss,
         "entropy": entropy,
         "mean_action": mean_action,
+        **head_q_metrics,
     }
     if cost_gate is not None:
         update_info.update(gate_info)

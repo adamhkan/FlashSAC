@@ -26,6 +26,12 @@ from flash_rl.evaluation import evaluate, record_video
 from flash_rl.types import Tensor
 
 
+def _eval_metrics(eval_info: dict) -> dict:
+    """Keep evaluation keys shared across tasks and treatments; success is a fraction."""
+    return {"eval/success_rate" if key == "avg_success_once" else f"eval/{key}": value
+            for key, value in eval_info.items()}
+
+
 def _rng_state() -> dict:
     state = {"python": random.getstate(), "numpy": np.random.get_state(), "torch": torch.get_rng_state()}
     if torch.cuda.is_available():
@@ -33,7 +39,7 @@ def _rng_state() -> dict:
     return state
 
 
-def _save_resume(resume_dir: str, agent, train_env, interaction_step: int) -> None:
+def _save_resume(resume_dir: str, agent, train_env, interaction_step: int, extra_state=None) -> None:
     """Atomic resume snapshot: agent (networks, optimizers, schedulers, reward normaliser, update step), replay buffer,
     interaction step, RNG states and the env's cross-episode state (body fatigue). Written to <dir>.tmp, then swapped."""
     import shutil
@@ -43,7 +49,7 @@ def _save_resume(resume_dir: str, agent, train_env, interaction_step: int) -> No
     agent.save(tmp)
     agent.save_replay_buffer(tmp)
     env_state = train_env.get_state() if hasattr(train_env, "get_state") else None
-    torch.save({"interaction_step": interaction_step, "rng": _rng_state(), "env_state": env_state}, os.path.join(tmp, "meta.pt"))
+    torch.save({"interaction_step": interaction_step, "rng": _rng_state(), "env_state": env_state, "extra_state": extra_state}, os.path.join(tmp, "meta.pt"))
     if os.path.isdir(resume_dir):
         shutil.rmtree(old, ignore_errors=True)
         os.replace(resume_dir, old)
@@ -85,9 +91,9 @@ def _save_selected(path, agent, env, cfg, interaction_step, elapsed):
     (dest / "trainer_config.yaml").write_text(OmegaConf.to_yaml(cfg))
     meta = dict(physical_transitions=interaction_step * cfg.num_train_envs,
                 vector_interactions=interaction_step, learner_updates=agent._update_step,
-                elapsed_seconds=elapsed, phase="scratch_online", source=pxp.get("code"),
+                elapsed_seconds=elapsed, phase=("staged_online" if pxp.get("suite", {}).get("recipe") == "learn_task_then_fatigue_v1" else "scratch_online"), source=pxp.get("code"),
                 environment_recovery="cross_episode_only; fresh physical reset on resume",
-                monitor="fatigue_off_deterministic; not planned suite evaluation",
+                monitor=((pxp.get("suite") or {}).get("monitor") or {}).get("namespace"),
                 categorical=json.loads((dest / "categorical.json").read_text()))
     (dest / "checkpoint.json").write_text(json.dumps(meta, indent=2))
     torch.save(dict(rng=_rng_state(), env_state=env.get_state()), dest / "history_state.pt")
@@ -182,7 +188,7 @@ def run(args: argparse.Namespace) -> None:
         # initial evaluation
         eval_info = evaluate(agent, eval_env, cfg.num_eval_episodes, cfg.env.env_type)
         video_info = record_video(agent, record_env, cfg.num_record_episodes, cfg.env.env_type)
-        logger.update_metric(**({f"monitor_fatigue_off_deterministic/{k}":v for k,v in eval_info.items()} if cfg.get("pxp_suite") else eval_info))
+        logger.update_metric(**_eval_metrics(eval_info))
         logger.update_metric(**video_info)
         logger.log_metric(step=0)
         logger.reset()
@@ -253,7 +259,7 @@ def run(args: argparse.Namespace) -> None:
             # evaluation
             if cfg.evaluation_per_interaction_step and interaction_step % cfg.evaluation_per_interaction_step == 0:
                 eval_info = evaluate(agent, eval_env, cfg.num_eval_episodes, cfg.env.env_type)
-                logger.update_metric(**({f"monitor_fatigue_off_deterministic/{k}":v for k,v in eval_info.items()} if cfg.get("pxp_suite") else eval_info))
+                logger.update_metric(**_eval_metrics(eval_info))
 
             # metrics
             if cfg.metrics_per_interaction_step and interaction_step % cfg.metrics_per_interaction_step == 0:
@@ -301,7 +307,7 @@ def run(args: argparse.Namespace) -> None:
     # final evaluation
     eval_info = evaluate(agent, eval_env, cfg.num_eval_episodes, cfg.env.env_type)
     video_info = record_video(agent, record_env, cfg.num_record_episodes, cfg.env.env_type)
-    logger.update_metric(**({f"monitor_fatigue_off_deterministic/{k}":v for k,v in eval_info.items()} if cfg.get("pxp_suite") else eval_info))
+    logger.update_metric(**_eval_metrics(eval_info))
     logger.update_metric(**video_info)
     if cfg.get("pxp_suite"):
         logger.update_metric(**{"training/physical_transitions": int(env_step),
