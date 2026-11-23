@@ -94,6 +94,9 @@ def _save_selected(path, agent, env, cfg, interaction_step, elapsed):
                 environment_recovery="cross_episode_only; fresh physical reset on resume",
                 monitor=((pxp.get("suite") or {}).get("monitor") or {}).get("namespace"),
                 categorical=json.loads((dest / "categorical.json").read_text()))
+    schedule = getattr(agent, "success_cost_schedule", None)
+    if schedule is not None:
+        meta["success_cost_schedule"] = schedule.state_dict()
     (dest / "checkpoint.json").write_text(json.dumps(meta, indent=2))
     torch.save(dict(rng=_rng_state(), env_state=env.get_state()), dest / "history_state.pt")
     (dest / "COMPLETE").write_text("selected export complete\n")
@@ -162,6 +165,7 @@ def run(args: argparse.Namespace) -> None:
     #############################
 
     logger = create_logger(cfg)
+    success_schedule = getattr(agent, "success_cost_schedule", None)
     import time
     training_started = time.monotonic()
 
@@ -180,6 +184,11 @@ def run(args: argparse.Namespace) -> None:
     start_step = 1
     resume_state = {}
     resume_dir = cfg.get("resume_dir")
+    if success_schedule is not None and resume_dir is not None and not os.path.exists(resume_dir):
+        # The previous complete state can survive a stop between the two atomic directory renames.
+        previous = resume_dir + ".old"
+        if os.path.isfile(os.path.join(previous, "meta.pt")):
+            os.replace(previous, resume_dir)
     resumed = resume_dir is not None and os.path.isfile(os.path.join(resume_dir, "meta.pt"))
     if resumed:
         start_step = _load_resume(resume_dir, agent, train_env, extra_state=resume_state) + 1
@@ -230,6 +239,11 @@ def run(args: argparse.Namespace) -> None:
                         values = np.asarray(env_infos[key])[:, column]
                         logger.update_metric(**{f"cost/{key}/{label}_mean": float(values.mean()),
                                                 f"cost/{key}/{label}_max": float(values.max())})
+        if "fixture_subgoals_ever" in env_infos:
+            finished = terminateds | truncateds
+            for column, label in enumerate(("placement", "fixture")):
+                for reached in env_infos["fixture_subgoals_ever"][finished, column]:
+                    logger.update_metric(**{f"training/episode_{label}_ever": float(reached)})
         if "episode_info" in env_infos:
             logger.update_metric(**env_infos["episode_info"])
 
@@ -244,6 +258,8 @@ def run(args: argparse.Namespace) -> None:
         if "heads" in env_infos:   # pxp.critic head signals (env type pxp)
             transition["heads"] = env_infos["heads"]
         agent.process_transition(transition)
+        if success_schedule is not None:
+            success_schedule.record_completions(terminateds, truncateds, env_infos, env_step)
         transition["next_observation"] = next_observations
         observations = next_observations
 
@@ -277,6 +293,8 @@ def run(args: argparse.Namespace) -> None:
                     logger.update_metric(**{"training/physical_transitions": int(env_step),
                          "training/vector_interactions": int(interaction_step), "training/learner_updates": int(agent._update_step),
                          "training/wall_seconds": time.monotonic()-training_started})
+                if success_schedule is not None:
+                    logger.update_metric(**success_schedule.metrics())
                 logger.log_metric(step=env_step)
                 logger.reset()
 
@@ -314,6 +332,8 @@ def run(args: argparse.Namespace) -> None:
         logger.update_metric(**{"training/physical_transitions": int(env_step),
             "training/vector_interactions": int(env_step//cfg.num_train_envs), "training/learner_updates": int(agent._update_step),
             "training/wall_seconds": time.monotonic()-training_started})
+    if success_schedule is not None:
+        logger.update_metric(**success_schedule.metrics())
     logger.log_metric(step=env_step)
     logger.reset()
 

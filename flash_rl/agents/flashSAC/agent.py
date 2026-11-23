@@ -15,6 +15,7 @@ from flash_rl.agents.flashSAC.network import (
     FlashSACDoubleCritic,
     FlashSACTemperature,
 )
+from flash_rl.agents.flashSAC.success_schedule import SuccessCostSchedule
 from flash_rl.agents.flashSAC.update import (
     update_actor,
     update_critic,
@@ -109,6 +110,7 @@ class FlashSACConfig:
     # None preserves historical behavior. Counts include every training world and survive native recovery.
     # Initial actor/temperature freeze is independent: the physical clock advances during that freeze.
     cost_weight_ramp_start_steps: Optional[int] = None
+    cost_weight_success_window_episodes: int = 0
     # init_replay_from: a replay_buffer.pt of the init_from run (narrower observation, task head only) loaded at a fresh
     # start with the new observation dims zero-padded; a trailing "valid" column in the stored heads marks those rows (0)
     # so the cost heads' TD loss ignores them (new rows: 1). null = fresh buffer, unchanged.
@@ -496,6 +498,16 @@ class FlashSACAgent(BaseAgent[FlashSACConfig]):
         assert cfg.cost_head_gamma is None or (self._pxp is not None and 0.0 <= cfg.cost_head_gamma < 1.0), \
             "cost_head_gamma needs a composed critic with cost heads and a value in [0, 1)"
         self._gate_on = cfg.cost_weight_gate_lo is not None or cfg.cost_weight_gate_hi is not None
+        self.success_cost_schedule = None
+        if cfg.cost_weight_success_window_episodes:
+            if self._gate_on or cfg.cost_weight_ramp_steps or cfg.cost_weight_ramp_start_steps is not None:
+                raise ValueError("the success schedule replaces the reward gate and transition ramp")
+            if self._pxp is None or self._pxp.kinds.count("cost") != 1:
+                raise ValueError("the success schedule requires one composed cost head")
+            cost_index = self._pxp.kinds.index("cost")
+            self.success_cost_schedule = SuccessCostSchedule(
+                cfg.cost_weight_success_window_episodes, self._pxp.weight_vector[cost_index]
+            )
         if cfg.cost_weight_ramp_start_steps is not None:
             assert cfg.cost_weight_ramp_start_steps >= 0 and cfg.cost_weight_ramp_steps > 0, \
                 "physical-transition ramp needs a nonnegative start and positive duration"
@@ -676,6 +688,10 @@ class FlashSACAgent(BaseAgent[FlashSACConfig]):
             self._ramp_start = self._env_steps
         ramp = self._cost_ramp(frozen)
         cost_mult = (self._cost_gate() if self._gate_on else 1.0) * ramp
+        success_schedule = self.success_cost_schedule
+        if success_schedule is not None:
+            cost_mult = success_schedule.success_fraction
+        do_actor_update = not frozen and self._update_step % self._cfg.actor_update_period == 0
         _update_info = _update_networks(
             batch=batch,
             actor=self._actor,
@@ -683,14 +699,17 @@ class FlashSACAgent(BaseAgent[FlashSACConfig]):
             target_critic=self._target_critic,
             temperature=self._temperature,
             cfg=self._cfg,
-            do_actor_update=(not frozen) and (self._update_step % self._cfg.actor_update_period == 0),
+            do_actor_update=do_actor_update,
             device=self._device,
             grad_scaler=self._grad_scaler,
             pxp=self._pxp,
-            cost_gate=cost_mult if (self._gate_on or self._cfg.cost_weight_ramp_steps > 0) else None,
+            cost_gate=cost_mult if (success_schedule is not None or self._gate_on
+                                    or self._cfg.cost_weight_ramp_steps > 0) else None,
             cost_mask=batch["heads"][:, -1] if self._heads_valid_col else None,
         )
         self._update_step += 1
+        if success_schedule is not None and do_actor_update:
+            success_schedule.record_actor_update(self._env_steps, self._update_step)
 
         # Convert tensors to floats
         update_info: dict[str, float] = {}
@@ -865,6 +884,8 @@ class FlashSACAgent(BaseAgent[FlashSACConfig]):
             agent_state["gate_max"] = self._gate_max
         agent_state["env_steps"] = self._env_steps
         agent_state["ramp_start"] = self._ramp_start
+        if self.success_cost_schedule is not None:
+            agent_state["success_cost_schedule"] = self.success_cost_schedule.state_dict()
         torch.save(agent_state, os.path.join(path, "agent_state.pt"))
         print(f"\033[32m[FlashSAC]\033[0m Successfully saved checkpoint {self._update_step} at {path}.")
 
@@ -885,7 +906,7 @@ class FlashSACAgent(BaseAgent[FlashSACConfig]):
         self._temperature.load(os.path.join(path, "temperature.pt"), load_optimizer=load_optimizer)
 
         # The run-start transition counter belongs to the scientific schedule, even when optimizer loading is off.
-        if load_optimizer or self._cfg.cost_weight_ramp_start_steps is not None:
+        if load_optimizer or self._cfg.cost_weight_ramp_start_steps is not None or self.success_cost_schedule is not None:
             agent_state_path = os.path.join(path, "agent_state.pt")
             assert os.path.exists(agent_state_path)
             agent_state = torch.load(agent_state_path, map_location=self._device)
@@ -899,6 +920,8 @@ class FlashSACAgent(BaseAgent[FlashSACConfig]):
             self._env_steps = int(agent_state["env_steps"] if self._cfg.cost_weight_ramp_start_steps is not None
                                   else agent_state.get("env_steps", 0))
             self._ramp_start = agent_state.get("ramp_start")
+            if self.success_cost_schedule is not None:
+                self.success_cost_schedule.load_state_dict(agent_state["success_cost_schedule"])
 
         if self._cfg.load_reward_normalizer:
             assert self.reward_normalizer is not None

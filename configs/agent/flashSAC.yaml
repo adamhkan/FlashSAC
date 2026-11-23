@@ -78,6 +78,8 @@ actor_freeze_updates: 0
 cost_weight_ramp_steps: 0
 # null preserves the freeze-relative ramp; explicit start counts all physical training transitions from run start.
 cost_weight_ramp_start_steps: null
+# Positive window enables a fixed-denominator training episode success schedule for the actor cost weight.
+cost_weight_success_window_episodes: 0
 init_replay_from: null
 # physical-exploration: per-step discount of the cost heads' TD targets (task head keeps gamma). null = gamma, unchanged.
 cost_head_gamma: null

@@ -36,6 +36,7 @@ class PxpVectorEnv(VectorEnv):
         if eval_mode:                           # evaluation worlds start from the benchmark inits only (no demo starts)
             env_cfg.pop("demo_starts", None)
         self._h1_ema = (body.get("fatigue") or {}).get("model") == "directional_torque_ema"
+        self._passive_cost_only = (body.get("suite_cost") or {}).get("arm") == "reference"
         self._critic_history = 24 if (body.get("suite_cost") or {}).get("arm") == "torque_jerk" else 0
         self._env = make_env(env_cfg, num_envs, seed=seed, body=body)
         self.num_envs = int(num_envs)
@@ -80,8 +81,8 @@ class PxpVectorEnv(VectorEnv):
             fresh = np.asarray(self._env.reset(np.flatnonzero(done))["state"], dtype=np.float32)
             obs[done] = fresh[done]
         self._observations = obs.copy()
-        for key in ("suite_raw_costs", "suite_normalized_costs", "suite_cost"):
-            if key in info:
+        for key in ("suite_raw_costs", "suite_normalized_costs", "suite_cost", "fixture_subgoals_ever"):
+            if key in info and not (self._passive_cost_only and key == "suite_normalized_costs"):
                 out[key] = np.asarray(info[key]).copy()
         return obs, np.asarray(reward, dtype=np.float32), terminated, truncated, out
 
