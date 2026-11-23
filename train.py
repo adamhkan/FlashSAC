@@ -57,15 +57,14 @@ def _save_resume(resume_dir: str, agent, train_env, interaction_step: int, extra
     shutil.rmtree(old, ignore_errors=True)
 
 
-def _load_resume(resume_dir: str, agent, train_env) -> int:
+def _load_resume(resume_dir: str, agent, train_env, extra_state: Optional[dict] = None) -> int:
     meta = torch.load(os.path.join(resume_dir, "meta.pt"), weights_only=False)
     agent.load(resume_dir)
     agent.load_replay_buffer(resume_dir)
-    # Network.load restores optimizer states but not the LR schedulers; a resumed run continues its schedule.
-    for net, name in ((agent._actor, "actor"), (agent._critic, "critic"), (agent._temperature, "temperature")):
-        ckpt = torch.load(os.path.join(resume_dir, f"{name}.pt"), map_location="cpu", weights_only=False)
-        if net.scheduler is not None and ckpt.get("scheduler_state_dict") is not None:
-            net.scheduler.load_state_dict(ckpt["scheduler_state_dict"])
+    # Network.load restores Adam and its scheduler together when load_optimizer is true.
+    # Leave both fresh when that setting is false.
+    if extra_state is not None:
+        extra_state.update(meta.get("extra_state") or {})
     rng = meta["rng"]
     random.setstate(rng["python"]); np.random.set_state(rng["numpy"]); torch.set_rng_state(rng["torch"])
     if "cuda" in rng and torch.cuda.is_available():
@@ -179,10 +178,11 @@ def run(args: argparse.Namespace) -> None:
 
     # resume (physical-exploration patch 3): continue from the last snapshot in cfg.resume_dir, if any
     start_step = 1
+    resume_state = {}
     resume_dir = cfg.get("resume_dir")
     resumed = resume_dir is not None and os.path.isfile(os.path.join(resume_dir, "meta.pt"))
     if resumed:
-        start_step = _load_resume(resume_dir, agent, train_env) + 1
+        start_step = _load_resume(resume_dir, agent, train_env, extra_state=resume_state) + 1
         print(f"Resumed from interaction step {start_step - 1}", flush=True)
     else:
         # initial evaluation
@@ -200,7 +200,7 @@ def run(args: argparse.Namespace) -> None:
         observations, env_infos = train_env.reset()
     actions: Optional[Tensor] = None
     transition: Optional[dict[str, Tensor]] = {"next_observation": observations} if resumed else None
-    update_counter = 0
+    update_counter = float(resume_state.get("update_credit", 0.0))
     update_info = {}
     env_step = (start_step - 1) * cfg.num_train_envs  # a leg resumed at the last step only runs the final evaluation
 
@@ -302,7 +302,8 @@ def run(args: argparse.Namespace) -> None:
                                interaction_step, time.monotonic()-training_started)
         # resume snapshot (patch 3), also before training starts so a preempted warm-up is not repeated
         if resume_dir is not None and cfg.get("resume_every") and interaction_step % cfg.resume_every == 0:
-            _save_resume(resume_dir, agent, train_env, interaction_step)
+            _save_resume(resume_dir, agent, train_env, interaction_step,
+                         extra_state={"update_credit": update_counter})
 
     # final evaluation
     eval_info = evaluate(agent, eval_env, cfg.num_eval_episodes, cfg.env.env_type)
