@@ -8,6 +8,7 @@ convention: the actor reads the first info["actor_observation_size"] entries, so
 trailing block of the state vector (pxp's fatigue block is). No rendering: record envs are not supported.
 """
 import json
+from pathlib import Path
 from typing import Any
 
 import gymnasium as gym
@@ -38,7 +39,10 @@ class PxpVectorEnv(VectorEnv):
         self._h1_ema = (body.get("fatigue") or {}).get("model") == "directional_torque_ema"
         self._passive_cost_only = (body.get("suite_cost") or {}).get("arm") == "reference"
         self._critic_history = 24 if (body.get("suite_cost") or {}).get("arm") == "torque_jerk" else 0
-        self._env = make_env(env_cfg, num_envs, seed=seed, body=body)
+        training_options = {}
+        if not eval_mode and env_cfg.get("reset_curriculum"):
+            training_options["curriculum_exposure_path"] = Path(pxp_config).with_name("reset-exposure.jsonl")
+        self._env = make_env(env_cfg, num_envs, seed=seed, body=body, **training_options)
         self.num_envs = int(num_envs)
         obs_shape = self._env.spec.obs["state"][0]
         self.single_observation_space = gym.spaces.Box(-np.inf, np.inf, obs_shape, np.float32)
