@@ -75,6 +75,8 @@ cost_weight_gate_latch: false
 # physical-exploration warm-start aids (0 = off): first N agent updates without actor/temperature updates; cost heads'
 # actor weight ramped 0 -> 1 over this many env steps after the freeze.
 actor_freeze_updates: 0
+# Inclusive physical-transition boundary for fitting only fresh raw cost twins.
+cost_only_through_env_steps: 0
 cost_weight_ramp_steps: 0
 # null preserves the freeze-relative ramp; explicit start counts all physical training transitions from run start.
 cost_weight_ramp_start_steps: null

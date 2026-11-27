@@ -13,6 +13,7 @@ from flash_rl.agents.base_agent import BaseAgent
 from flash_rl.agents.flashSAC.network import (
     FlashSACActor,
     FlashSACDoubleCritic,
+    FlashSACPrefitCritic,
     FlashSACTemperature,
 )
 from flash_rl.agents.flashSAC.success_schedule import SuccessCostSchedule
@@ -105,6 +106,8 @@ class FlashSACConfig:
     # temperature updates (all critic heads train). cost_weight_ramp_steps: the cost heads' actor weight is multiplied by
     # a ramp from 0 to 1 over this many env steps after the freeze ends (0 while frozen); composes with the gate. 0 = off.
     actor_freeze_updates: int = 0
+    # Inclusive post-insert physical clock; zero keeps the original fused architecture.
+    cost_only_through_env_steps: int = 0
     cost_weight_ramp_steps: int = 0
     # Opt-in run-start physical-transition schedule, replacing the reward gate and freeze-relative ramp.
     # None preserves historical behavior. Counts include every training world and survive native recovery.
@@ -191,17 +194,18 @@ def _init_flashsac_networks(
         actor.network.get_mean_and_std = torch.compile(actor.network.get_mean_and_std, mode=cfg.compile_mode)  # type: ignore
 
     # Initialize critic
-    critic_net = FlashSACDoubleCritic(
-        num_blocks=cfg.critic_num_blocks,
-        input_dim=critic_observation_dim + action_dim,
-        hidden_dim=cfg.critic_hidden_dim,
-        num_bins=cfg.critic_num_bins,
-        min_v=cfg.critic_min_v,
-        max_v=cfg.critic_max_v,
-        num_qs=num_qs,
-        head_supports=head_supports,
-        shared_backbone=cfg.critic_shared_backbone,
-    ).to(device)
+    def make_critic():
+        input_dim = critic_observation_dim + action_dim
+        if cfg.cost_only_through_env_steps:
+            return FlashSACPrefitCritic(cfg.critic_num_blocks, input_dim,
+                                       cfg.critic_hidden_dim, head_supports).to(device)
+        return FlashSACDoubleCritic(
+            num_blocks=cfg.critic_num_blocks, input_dim=input_dim, hidden_dim=cfg.critic_hidden_dim,
+            num_bins=cfg.critic_num_bins, min_v=cfg.critic_min_v, max_v=cfg.critic_max_v,
+            num_qs=num_qs, head_supports=head_supports, shared_backbone=cfg.critic_shared_backbone,
+        ).to(device)
+
+    critic_net = make_critic()
 
     critic_optimizer = optim.Adam(
         critic_net.parameters(),
@@ -222,17 +226,7 @@ def _init_flashsac_networks(
     )
 
     # Initialize target critic (same as critic but no optimizer)
-    target_critic_net = FlashSACDoubleCritic(
-        num_blocks=cfg.critic_num_blocks,
-        input_dim=critic_observation_dim + action_dim,
-        hidden_dim=cfg.critic_hidden_dim,
-        num_bins=cfg.critic_num_bins,
-        min_v=cfg.critic_min_v,
-        max_v=cfg.critic_max_v,
-        num_qs=num_qs,
-        head_supports=head_supports,
-        shared_backbone=cfg.critic_shared_backbone,
-    ).to(device)
+    target_critic_net = make_critic()
     target_critic_net.load_state_dict(critic_net.state_dict())
     target_critic = Network(
         network=target_critic_net,
@@ -393,6 +387,7 @@ def _update_networks(
         diagnose_support=cfg.diagnose_support,
         head_supports=categorical_supports(cfg, ("task",) if pxp is None else pxp.kinds),
         cost_mask=cost_mask,
+        cost_index_from_upper=cfg.cost_only_through_env_steps > 0,
     )
 
     target_critic_info = update_target_network(
@@ -525,6 +520,14 @@ class FlashSACAgent(BaseAgent[FlashSACConfig]):
         if cfg.critic_shared_backbone and cfg.init_from:
             raise ValueError("shared critic starts from scratch; independent-critic warm starts are unsupported")
 
+        if cfg.cost_only_through_env_steps:
+            if (cfg.cost_only_through_env_steps < 0 or self._pxp is None
+                    or self._pxp.kinds != ("task", "cost") or cfg.critic_shared_backbone):
+                raise ValueError("cost-only prefit needs independent task and cost twins")
+            if (cfg.cost_critic_max_v is None or cfg.cost_critic_max_v > 0 or cfg.cost_entropy_backup
+                    or cfg.normalize_reward or self._pxp.cost_scale != 1 or cfg.init_replay_from):
+                raise ValueError("cost-only prefit needs raw negative cost, a nonpositive grid and fresh replay")
+
         # Initialize networks
         (
             self._actor,
@@ -540,6 +543,18 @@ class FlashSACAgent(BaseAgent[FlashSACConfig]):
             num_qs=2 if self._pxp is None else 2 * self._pxp.G,
             head_supports=categorical_supports(self._cfg, ("task",) if self._pxp is None else self._pxp.kinds),
         )
+        if cfg.cost_only_through_env_steps:
+            # The joint optimizer owns both heads. Adam creates moments and advances
+            # its per-parameter step only for tensors with gradients. During prefit,
+            # only the cost tensors participate in forward, normalization and EMA.
+            view = dict(compile_network=cfg.use_compile, compile_mode=cfg.compile_mode,
+                        use_weight_normalization=True)
+            self._cost_twins = Network(self._critic.network.twins_by_head[1],
+                                       optimizer=self._critic.optimizer,
+                                       scheduler=self._critic.scheduler, **view)
+            self._target_cost_twins = Network(self._target_critic.network.twins_by_head[1],
+                                              ema_source=self._cost_twins,
+                                              ema_tau=cfg.critic_target_update_tau, **view)
         self._update_step = 0
         self._env_steps = 0                    # env transitions seen (for cost_weight_ramp_steps)
         self._heads_valid_col = False          # init_replay_from: stored heads carry a trailing valid column
@@ -650,6 +665,24 @@ class FlashSACAgent(BaseAgent[FlashSACConfig]):
     def can_start_training(self) -> bool:
         return self._replay_buffer.can_sample()
 
+    def cost_prefit_active(self) -> bool:
+        limit = self._cfg.cost_only_through_env_steps
+        return limit > 0 and self._env_steps <= limit
+
+    def _update_cost_twins(self, batch):
+        cfg = self._cfg
+        cost_batch = dict(batch, reward=batch["head_reward"][1], terminated=batch["head_done"][1])
+        info = update_critic(
+            actor=self._actor, critic=self._cost_twins, target_critic=self._target_cost_twins,
+            temperature=self._temperature, batch=cost_batch,
+            min_v=cfg.cost_critic_min_v, max_v=cfg.cost_critic_max_v, num_bins=cfg.cost_critic_num_bins,
+            gamma=cfg.gamma if cfg.cost_head_gamma is None else cfg.cost_head_gamma,
+            n_step=cfg.n_step, device=self._device, use_amp=cfg.use_amp, grad_scaler=self._grad_scaler,
+            scalar_cost_name=self._pxp.names[1], diagnose_support=cfg.diagnose_support,
+        )
+        update_target_network(self._target_cost_twins)
+        return info
+
     def update(self) -> dict[str, Any]:
         batch = cast(dict[str, torch.Tensor], self._replay_buffer.sample())
         if self._demo_buffer is not None:   # patch 4: online rows first, then demo rows
@@ -682,7 +715,8 @@ class FlashSACAgent(BaseAgent[FlashSACConfig]):
                 batch["head_reward"] = self.reward_normalizer.normalize_rewards(batch["head_reward"])
 
         # Update step
-        frozen = self._update_step < self._cfg.actor_freeze_updates
+        prefit = self.cost_prefit_active()
+        frozen = prefit or self._update_step < self._cfg.actor_freeze_updates
         if (self._cfg.cost_weight_ramp_start_steps is None and not frozen
                 and self._cfg.cost_weight_ramp_steps > 0 and self._ramp_start is None):
             self._ramp_start = self._env_steps
@@ -692,21 +726,24 @@ class FlashSACAgent(BaseAgent[FlashSACConfig]):
         if success_schedule is not None:
             cost_mult = success_schedule.success_fraction
         do_actor_update = not frozen and self._update_step % self._cfg.actor_update_period == 0
-        _update_info = _update_networks(
-            batch=batch,
-            actor=self._actor,
-            critic=self._critic,
-            target_critic=self._target_critic,
-            temperature=self._temperature,
-            cfg=self._cfg,
-            do_actor_update=do_actor_update,
-            device=self._device,
-            grad_scaler=self._grad_scaler,
-            pxp=self._pxp,
-            cost_gate=cost_mult if (success_schedule is not None or self._gate_on
-                                    or self._cfg.cost_weight_ramp_steps > 0) else None,
-            cost_mask=batch["heads"][:, -1] if self._heads_valid_col else None,
-        )
+        if prefit:
+            _update_info = self._update_cost_twins(batch)
+        else:
+            _update_info = _update_networks(
+                batch=batch,
+                actor=self._actor,
+                critic=self._critic,
+                target_critic=self._target_critic,
+                temperature=self._temperature,
+                cfg=self._cfg,
+                do_actor_update=do_actor_update,
+                device=self._device,
+                grad_scaler=self._grad_scaler,
+                pxp=self._pxp,
+                cost_gate=cost_mult if (success_schedule is not None or self._gate_on
+                                        or self._cfg.cost_weight_ramp_steps > 0) else None,
+                cost_mask=batch["heads"][:, -1] if self._heads_valid_col else None,
+            )
         self._update_step += 1
         if success_schedule is not None and do_actor_update:
             success_schedule.record_actor_update(self._env_steps, self._update_step)
@@ -735,7 +772,7 @@ class FlashSACAgent(BaseAgent[FlashSACConfig]):
             update_info["cost_gate/exposed"] = float(self._cost_gate() > 0)
             update_info["cost_gate/fully_open"] = float(self._cost_gate() == 1)
             update_info["cost_gate/reward_mean"] = float("nan") if self._reward_mean is None else self._reward_mean
-        if self._cfg.actor_freeze_updates > 0:
+        if self._cfg.actor_freeze_updates > 0 or self._cfg.cost_only_through_env_steps:
             update_info["actor/frozen"] = float(frozen)
         if self._cfg.cost_weight_ramp_steps > 0:
             update_info["actor/cost_ramp"] = ramp
@@ -823,6 +860,24 @@ class FlashSACAgent(BaseAgent[FlashSACConfig]):
         actor_sd = load_sd("actor.pt"); critic_sd = load_sd("critic.pt"); target_sd = load_sd("target_critic.pt")
         for net, sd in ((self._critic, critic_sd), (self._target_critic, target_sd)):
             module = net_module(net)
+            if isinstance(module, FlashSACPrefitCritic):
+                # Import the parent's task twins only. Warm-starting and resuming
+                # have different semantics: load() restores both fitted heads.
+                if "twins_by_head.0.predictor.bin_values" in sd:
+                    prefix = "twins_by_head.0."
+                    task = {k[len(prefix):]: v for k, v in sd.items() if k.startswith(prefix)}
+                else:
+                    task = {}
+                    for key, value in sd.items():
+                        if key.startswith("head_predictors.") and not key.startswith("head_predictors.0."):
+                            continue
+                        key = key.replace("head_predictors.0.", "predictor.")
+                        task[key] = value if key.endswith("bin_values") else value[:2]
+                sd.clear()
+                sd.update(task)
+                module = module.twins_by_head[0]
+                if sd.keys() != module.state_dict().keys() or sd["embedder.norm.weight"].shape[0] != 2:
+                    raise ValueError("init_from does not contain a complete native task twin")
             if module.head_supports is not None:
                 # init_from is actor + task warm start, with all cost twins freshly initialized.
                 for key in list(sd):
@@ -844,8 +899,14 @@ class FlashSACAgent(BaseAgent[FlashSACConfig]):
         obs_old_critic = critic_sd["embedder.norm.weight"].shape[-1] - self._action_dim
         with torch.no_grad():
             a = net_module(self._actor); a.load_state_dict(padded(actor_sd, a.state_dict(), obs_old_actor, self._actor_observation_dim, False))
-            c = net_module(self._critic); c.load_state_dict(padded(critic_sd, c.state_dict(), obs_old_critic, self._critic_observation_dim, True))
-            tc = net_module(self._target_critic); tc.load_state_dict(padded(target_sd, tc.state_dict(), obs_old_critic, self._critic_observation_dim, True))
+            c = net_module(self._critic)
+            tc = net_module(self._target_critic)
+            if isinstance(c, FlashSACPrefitCritic):
+                c, tc = c.twins_by_head[0], tc.twins_by_head[0]
+                if actor_sd.keys() != a.state_dict().keys():
+                    raise ValueError("init_from does not contain the complete native actor")
+            c.load_state_dict(padded(critic_sd, c.state_dict(), obs_old_critic, self._critic_observation_dim, True))
+            tc.load_state_dict(padded(target_sd, tc.state_dict(), obs_old_critic, self._critic_observation_dim, True))
         self._temperature.load(os.path.join(path, "temperature.pt"), load_optimizer=False)
         rn = os.path.join(path, "reward_normalizer.pt")
         if self.reward_normalizer is not None and os.path.isfile(rn):
@@ -906,7 +967,8 @@ class FlashSACAgent(BaseAgent[FlashSACConfig]):
         self._temperature.load(os.path.join(path, "temperature.pt"), load_optimizer=load_optimizer)
 
         # The run-start transition counter belongs to the scientific schedule, even when optimizer loading is off.
-        if load_optimizer or self._cfg.cost_weight_ramp_start_steps is not None or self.success_cost_schedule is not None:
+        physical_schedule = self._cfg.cost_weight_ramp_start_steps is not None or self._cfg.cost_only_through_env_steps > 0
+        if load_optimizer or physical_schedule or self.success_cost_schedule is not None:
             agent_state_path = os.path.join(path, "agent_state.pt")
             assert os.path.exists(agent_state_path)
             agent_state = torch.load(agent_state_path, map_location=self._device)
@@ -917,7 +979,7 @@ class FlashSACAgent(BaseAgent[FlashSACConfig]):
                 self._reward_mean = agent_state.get("reward_mean")
                 self._gate_max = float(agent_state.get("gate_max", 0.0))
             # A declared physical schedule must never silently restart from zero on a checkpoint lacking its count.
-            self._env_steps = int(agent_state["env_steps"] if self._cfg.cost_weight_ramp_start_steps is not None
+            self._env_steps = int(agent_state["env_steps"] if physical_schedule
                                   else agent_state.get("env_steps", 0))
             self._ramp_start = agent_state.get("ramp_start")
             if self.success_cost_schedule is not None:

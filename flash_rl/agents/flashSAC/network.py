@@ -153,6 +153,41 @@ class FlashSACDoubleCritic(nn.Module):
         return super().load_state_dict(state_dict, strict=strict, assign=assign)
 
 
+class FlashSACPrefitCritic(nn.Module):
+    """Keep each head's parameters and running statistics independently addressable."""
+
+    def __init__(self, num_blocks, input_dim, hidden_dim, head_supports):
+        super().__init__()
+        self.head_supports = head_supports
+        self.num_qs = 2 * len(head_supports)
+        self.twins_by_head = nn.ModuleList(
+            FlashSACDoubleCritic(num_blocks, input_dim, hidden_dim, n, lo, hi)
+            for n, lo, hi in head_supports
+        )
+
+    def forward(self, observations, actions, training):
+        pairs = [twins(observations, actions, training) for twins in self.twins_by_head]
+        return torch.cat([q for q, _ in pairs], dim=0), {
+            "head_log_prob": tuple(info["log_prob"] for _, info in pairs)
+        }
+
+    def categorical_metadata(self):
+        metadata = [twins.categorical_metadata() for twins in self.twins_by_head]
+        return dict(metadata[0], architecture="independent_prefit_twins", layout="separate",
+                    num_qs=self.num_qs, num_backbones=self.num_qs,
+                    heads=[m["heads"][0] for m in metadata])
+
+    def validate_grid_state(self, state):
+        for i, twins in enumerate(self.twins_by_head):
+            prefix = f"twins_by_head.{i}."
+            twins.validate_grid_state({key[len(prefix):]: value for key, value in state.items()
+                                       if key.startswith(prefix)})
+
+    def load_state_dict(self, state_dict, strict=True, assign=False):
+        self.validate_grid_state(state_dict)
+        return super().load_state_dict(state_dict, strict=strict, assign=assign)
+
+
 class FlashSACTemperature(nn.Module):
     def __init__(self, initial_value: float = 0.01):
         super().__init__()

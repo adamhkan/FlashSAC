@@ -39,6 +39,7 @@ def _compute_categorical_td_target(
     num_bins: int,
     min_v: float,
     max_v: float,
+    index_from_upper: bool = False,
 ) -> torch.Tensor:
     batch_size = reward.shape[0]
 
@@ -57,11 +58,15 @@ def _compute_categorical_td_target(
     target_bin_values = torch.clamp(target_bin_values, min_v, max_v)
 
     # update indices
-    b = (target_bin_values - min_v) / bin_width
-    lower = torch.floor(b).long()
-    upper = torch.clamp(lower + 1, 0, num_bins - 1)
-
-    frac = b - lower.float()
+    # On a wide nonpositive cost grid the first nonzero return can be much
+    # smaller than float32 spacing near |min_v|. Index from zero to retain it.
+    b = ((max_v - target_bin_values) if index_from_upper else (target_bin_values - min_v)) / bin_width
+    base = torch.floor(b).long().clamp(0, num_bins - 1)
+    neighbor = torch.clamp(base + 1, 0, num_bins - 1)
+    frac = (b - base.float()).clamp(0., 1.)
+    if index_from_upper:
+        base = (num_bins - 1) - base
+        neighbor = (num_bins - 1) - neighbor
 
     # Compute target probabilities using exp
     target_probs_exp = target_log_probs.exp()
@@ -72,8 +77,8 @@ def _compute_categorical_td_target(
     target_probs = torch.zeros(batch_size, num_bins, dtype=target_probs_exp.dtype, device=target_probs_exp.device)
 
     # Scatter operations
-    target_probs.scatter_add_(1, lower, m_l)
-    target_probs.scatter_add_(1, upper, m_u)
+    target_probs.scatter_add_(1, base, m_l)
+    target_probs.scatter_add_(1, neighbor, m_u)
 
     return target_probs
 
@@ -211,6 +216,8 @@ def update_critic(
     cost_entropy_backup: bool = True,
     diagnose_support: bool = False,
     head_supports=None,
+    scalar_cost_name: Optional[str] = None,
+    cost_index_from_upper: bool = False,
 ) -> dict[str, torch.Tensor]:
     """Update critic network.
 
@@ -247,9 +254,10 @@ def update_critic(
             next_actions = next_actions.clone()
             next_actor_log_probs = info["log_prob"].clone()
 
-            temp_value = temperature()
-
-            next_actor_entropy = temp_value * next_actor_log_probs
+            # A scalar cost-only update uses the signed cost reward/mask passed by
+            # the caller and the unchanged sampled next action, without entropy.
+            next_actor_entropy = (torch.zeros_like(next_actor_log_probs) if scalar_cost_name is not None
+                                  else temperature() * next_actor_log_probs)
             obs_all = torch.cat([batch["observation"], batch["next_observation"]], dim=0)  # type: ignore
             act_all = torch.cat([batch["action"], next_actions], dim=0)  # type: ignore
 
@@ -278,6 +286,7 @@ def update_critic(
                     num_bins=num_bins,
                     min_v=min_v,
                     max_v=max_v,
+                    index_from_upper=scalar_cost_name is not None,
                 )
             else:
                 G = pxp.G
@@ -293,6 +302,7 @@ def update_critic(
                         actor_entropy=next_actor_entropy if cost_entropy_backup or pxp.kinds[g] != "cost" else torch.zeros_like(next_actor_entropy),
                         gamma=(cost_gamma if cost_gamma is not None and pxp.kinds[g] == "cost" else gamma) ** n_step,
                         num_bins=grids[g][0], min_v=grids[g][1], max_v=grids[g][2],
+                        index_from_upper=cost_index_from_upper and pxp.kinds[g] == "cost",
                     ) for g in range(G)
                 )
             max_entropy_bonus = next_actor_entropy.max()
@@ -300,7 +310,7 @@ def update_critic(
             support_metrics = {}
             groups = range(1 if pxp is None else pxp.G)
             for g in groups if diagnose_support else ():
-                kind = "task" if pxp is None else pxp.names[g]
+                kind = (scalar_cost_name or "task") if pxp is None else pxp.names[g]
                 logp = next_q_log_probs if pxp is None else _select_min_q_log_probs(nq[g], nlp[g])
                 r = batch["reward"] if pxp is None else batch["head_reward"][g]
                 done = batch["terminated"] if pxp is None else batch["head_done"][g]
