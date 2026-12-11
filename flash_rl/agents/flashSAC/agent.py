@@ -648,7 +648,9 @@ class FlashSACAgent(BaseAgent[FlashSACConfig]):
         if self._cfg.asymmetric_observation:
             observations = observations[:, : self._actor_observation_dim]
         with torch.no_grad():
-            mean, std = self._actor.get_mean_and_std(observations, training=False)
+            mean, std = self._actor.apply(
+                "get_mean_and_std", observations=observations, training=False
+            )
             noise = torch.randn(mean.shape, dtype=mean.dtype, device=mean.device, generator=generator)
             return torch.tanh(mean + std * noise).cpu().numpy()
 
