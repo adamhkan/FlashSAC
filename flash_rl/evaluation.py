@@ -1,3 +1,4 @@
+from collections.abc import Callable
 from typing import Any, MutableMapping
 
 import numpy as np
@@ -12,6 +13,8 @@ def evaluate(
     env: VectorEnv[NDArray, NDArray, NDArray],
     num_episodes: int,
     env_type: str,
+    *,
+    action_sampler: Callable[[NDArray], Tensor] | None = None,
 ) -> dict[str, float]:
     num_envs = env.num_envs
 
@@ -39,11 +42,10 @@ def evaluate(
         prev_transition: MutableMapping[str, Tensor] = {"next_observation": observations}
         dones = np.zeros(num_envs)
         while np.sum(dones) < num_envs:
-            actions = agent.sample_actions(
-                interaction_step=0,
-                prev_transition=prev_transition,
-                training=False,
-            )
+            if action_sampler is not None:
+                actions = action_sampler(prev_transition["next_observation"])
+            else:
+                actions = agent.sample_actions(interaction_step=0, prev_transition=prev_transition, training=False)
             actions = np.array(actions)
             next_observations, rewards, terminateds, truncateds, infos = env.step(actions)
 

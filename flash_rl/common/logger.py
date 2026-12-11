@@ -28,7 +28,11 @@ def _pxp_logging_config(cfg: Any) -> dict:
             "demo_starts": False,
         }
         if cfg.agent.agent_type == "flashSAC":
-            evaluation["deterministic"] = True  # sample_actions(training=False) uses temperature=0
+            diagnostic = cfg.get("diagnostic") or {}
+            mode = diagnostic.get("evaluation_action_mode", "deterministic")
+            evaluation["deterministic"] = mode == "deterministic"
+            if mode == "iid_gaussian":
+                evaluation["action_sampling_seed"] = diagnostic.get("evaluation_action_seed", 20261211)
         return {"pxp": pxp, "evaluation": evaluation}
     except Exception as exc:
         warnings.warn(f"Optional pxp logging configuration unavailable: {exc}")

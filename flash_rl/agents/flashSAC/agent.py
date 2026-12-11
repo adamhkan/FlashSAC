@@ -640,6 +640,18 @@ class FlashSACAgent(BaseAgent[FlashSACConfig]):
 
         return actions.cpu().numpy()
 
+    def sample_evaluation_actions(
+        self, observations: Tensor, *, generator: torch.Generator
+    ) -> Tensor:
+        """Sample the deployed SAC policy without touching training exploration state."""
+        observations = torch.as_tensor(observations, dtype=torch.float32, device=self._device)
+        if self._cfg.asymmetric_observation:
+            observations = observations[:, : self._actor_observation_dim]
+        with torch.no_grad():
+            mean, std = self._actor.get_mean_and_std(observations, training=False)
+            noise = torch.randn(mean.shape, dtype=mean.dtype, device=mean.device, generator=generator)
+            return torch.tanh(mean + std * noise).cpu().numpy()
+
     def process_transition(self, transition: MutableMapping[str, Tensor]) -> None:
         if self._heads_valid_col:   # init_replay_from: new rows carry valid = 1
             h = np.asarray(transition["heads"], dtype=np.float32).reshape(len(np.asarray(transition["reward"])), -1)
