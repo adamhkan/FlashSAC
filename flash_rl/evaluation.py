@@ -22,12 +22,15 @@ def evaluate(
     total_success_once_list = []
     total_success_end_list = []
     total_length_list = []
+    timeouts = 0
+    missing_success = 0
 
     for _ in range(num_eval_episodes_per_env):
         returns = np.zeros(num_envs)
         lengths = np.zeros(num_envs)
         success_once = np.zeros(num_envs)
         success_end = np.zeros(num_envs)
+        success_observed = np.zeros(num_envs, dtype=bool)
         if env_type == "isaaclab":
             observations, infos = env.reset(random_start_init=False)  # type: ignore[call-arg]
         else:
@@ -50,7 +53,10 @@ def evaluate(
             lengths += 1 - dones
 
             if "success" in infos:
-                success = infos["success"].astype("float") * (1 - dones)
+                reported = infos["success"]
+                success_observed |= (~dones.astype(bool) & infos.get("_success", True)
+                                     & np.isin(reported, (False, True)))
+                success = reported.astype("float") * (1 - dones)
                 success_once = np.logical_or(success_once, success)
 
             if "final_info" in infos:
@@ -64,12 +70,14 @@ def evaluate(
 
             # once an episode is done in a sub-environment, we assume it to be done.
             # also, we assume to be done whether it is terminated or truncated during evaluation.
+            timeouts += np.count_nonzero(truncateds & ~dones.astype(bool))
             dones = np.maximum(dones, terminateds)
             dones = np.maximum(dones, truncateds)
 
             # proceed
             observations = next_observations
 
+        missing_success += np.count_nonzero(~success_observed)
         for env_idx in range(num_envs):
             total_return_list.append(returns[env_idx])
             total_length_list.append(lengths[env_idx])
@@ -81,6 +89,10 @@ def evaluate(
         "avg_length": float(np.mean(total_length_list)),
         "avg_success_once": float(np.mean(total_success_once_list)),
         "avg_success_end": float(np.mean(total_success_end_list)),
+        "attempts": len(total_success_once_list),
+        "successes": int(np.sum(total_success_once_list)),
+        "timeouts": int(timeouts),
+        "errors": int(missing_success),
     }
 
     env.reset()

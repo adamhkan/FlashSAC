@@ -53,6 +53,8 @@ class WandbTrainerLogger:
         if cfg.get("pxp_suite") and wandb.run is None:
             raise RuntimeError("online W&B tracking must initialize before suite training")
         logging_config = _pxp_logging_config(cfg)
+        env_config = logging_config.get("pxp", {}).get("env", {})
+        self.eval_task = env_config.get("task") or env_config.get("env_name") or cfg.env.env_type
         if logging_config:
             try:
                 wandb.config.update(logging_config)
@@ -67,6 +69,22 @@ class WandbTrainerLogger:
                 warnings.warn(f"Optional W&B run reference file unavailable: {exc}")
         self.media_dict: dict[str, Any] = {}
         self.reset()
+
+    def log_evaluation(self, data: dict, step: int) -> None:
+        try:
+            self._wandb.log({"eval/task": self.eval_task, **data}, step=step, commit=False)
+        except Exception as exc:
+            warnings.warn(f"Could not publish evaluation at step {step}: {exc}")
+
+    def record_run(self, directory) -> None:
+        try:
+            run = self._wandb.run
+            directory = Path(directory)
+            directory.mkdir(parents=True, exist_ok=True)
+            (directory / "tracking.json").write_text(json.dumps(
+                {"run_id": run.id, "url": run.url, "run_path": [run.entity, run.project, run.id]}))
+        except Exception as exc:
+            warnings.warn(f"Optional W&B run reference unavailable: {exc}")
 
     def finish(self):
         self._wandb.finish()
@@ -102,6 +120,8 @@ class TensorboardTrainerLogger:
         self.writer = SummaryWriter(log_dir=log_dir)  # type: ignore[no-untyped-call]
         self.writer.add_text("config", OmegaConf.to_yaml(cfg))  # type: ignore[no-untyped-call]
         logging_config = _pxp_logging_config(cfg)
+        env_config = logging_config.get("pxp", {}).get("env", {})
+        self.eval_task = env_config.get("task") or env_config.get("env_name") or cfg.env.env_type
         if logging_config:
             try:
                 self.writer.add_text("pxp_config", json.dumps(logging_config, indent=2))

@@ -26,10 +26,25 @@ from flash_rl.evaluation import evaluate, record_video
 from flash_rl.types import Tensor
 
 
-def _eval_metrics(eval_info: dict) -> dict:
-    """Keep evaluation keys shared across tasks and treatments; success is a fraction."""
-    return {"eval/success_rate" if key == "avg_success_once" else f"eval/{key}": value
-            for key, value in eval_info.items()}
+def _eval_metrics(eval_info: dict, step: int, cfg) -> dict:
+    """Keep the native fields and label the actual evaluation clock and policy."""
+    data = {f"eval/{key}": value for key, value in eval_info.items()}
+    complete = eval_info.get("attempts", 0) > 0 and eval_info.get("errors") == 0
+    data.update({"eval/checkpoint_update": step, "eval/checkpoint_unit": "physical_control",
+                 "eval/physical_controls": step, "eval/completed": int(complete),
+                 "eval/pipeline": "flashsac", "eval/protocol": "native_development", "eval/best_of_n": 1,
+                 "eval/sampler": "deterministic" if cfg.agent.agent_type == "flashSAC" else "native_eval_action"})
+    if complete:
+        data["eval/success_rate"] = eval_info["avg_success_once"]
+    return data
+
+
+def _report_evaluation(logger, eval_info, step, cfg):
+    data = _eval_metrics(eval_info, step, cfg)
+    if hasattr(logger, "log_evaluation"):
+        logger.log_evaluation(data, step)
+    else:
+        logger.update_metric(**{key: value for key, value in data.items() if isinstance(value, (int, float))})
 
 
 def _rng_state() -> dict:
@@ -173,6 +188,8 @@ def run(args: argparse.Namespace) -> None:
     script_dir = os.path.dirname(os.path.abspath(sys.argv[0]))
     save_path_resolved = cfg.save_path.replace("TIMESTAMP", datetime.now().strftime("%m%d-%H%M%S"))
     save_path_base = save_path_resolved if os.path.isabs(save_path_resolved) else script_dir + "/" + save_path_resolved
+    if hasattr(logger, "record_run"):
+        logger.record_run(save_path_base)
     if cfg.agent_load_path is not None:
         load_path = os.path.join(script_dir, cfg.agent_load_path)
         agent.load(load_path)
@@ -197,7 +214,7 @@ def run(args: argparse.Namespace) -> None:
         # initial evaluation
         eval_info = evaluate(agent, eval_env, cfg.num_eval_episodes, cfg.env.env_type)
         video_info = record_video(agent, record_env, cfg.num_record_episodes, cfg.env.env_type)
-        logger.update_metric(**_eval_metrics(eval_info))
+        _report_evaluation(logger, eval_info, 0, cfg)
         logger.update_metric(**video_info)
         logger.log_metric(step=0)
         logger.reset()
@@ -275,7 +292,7 @@ def run(args: argparse.Namespace) -> None:
             # evaluation
             if cfg.evaluation_per_interaction_step and interaction_step % cfg.evaluation_per_interaction_step == 0:
                 eval_info = evaluate(agent, eval_env, cfg.num_eval_episodes, cfg.env.env_type)
-                logger.update_metric(**_eval_metrics(eval_info))
+                _report_evaluation(logger, eval_info, env_step, cfg)
 
             # metrics
             if cfg.metrics_per_interaction_step and interaction_step % cfg.metrics_per_interaction_step == 0:
@@ -326,7 +343,7 @@ def run(args: argparse.Namespace) -> None:
     # final evaluation
     eval_info = evaluate(agent, eval_env, cfg.num_eval_episodes, cfg.env.env_type)
     video_info = record_video(agent, record_env, cfg.num_record_episodes, cfg.env.env_type)
-    logger.update_metric(**_eval_metrics(eval_info))
+    _report_evaluation(logger, eval_info, env_step, cfg)
     logger.update_metric(**video_info)
     if cfg.get("pxp_suite"):
         logger.update_metric(**{"training/physical_transitions": int(env_step),
